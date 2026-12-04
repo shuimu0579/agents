@@ -207,6 +207,11 @@ only when the task explicitly does not need the external model or the CLI is
 missing/unauthenticated (and state the fallback), not merely because a heartbeat
 stopped or an attempt exited non-zero.
 
+The global `agy` priority in `~/AGENTS.md` governs ad-hoc selection and
+`cc-suite:agy` delegations. Roles with an ADR-pinned route in
+`hooks/lib/executor.sh` (currently `posca`, `anthory`; ADR 0018) use that fixed
+route and fallback chain as an explicit exception.
+
 ### Bash policy
 
 - Review-only roles have no Bash; the gate denies them with `rule:review-only`.
