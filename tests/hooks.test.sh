@@ -921,10 +921,117 @@ fb_models="$(cat "$FB_LOG" 2>/dev/null | tr '\n' ',')"
 if [ "$fb_rc" -eq 0 ] \
    && [ "$fb_models" = "claude-opus-5-5-high:,gemini-pro-orchestrator:,gemini-pro-orchestrator-neon:${ORCH_SETTINGS}," ] \
    && printf '%s' "$fb_out" | grep -qx 'response from gemini-pro-orchestrator-neon' \
+   && printf '%s' "$fb_out" | grep -q 'agent-cli: attempt 1/3 model=claude-opus-5-5-high started' \
    && ! printf '%s' "$fb_out" | grep -q 'failed attempt output'; then
   PASS=$((PASS + 1)); echo "PASS  wrapper fallback: failed attempts fall through, neon attempt carries --settings"
 else
   FAIL=$((FAIL + 1)); echo "FAIL  wrapper fallback (rc=$fb_rc log=[$fb_models] out=[$fb_out])"
+fi
+
+# --- audit 20261204: supervision regressions (streams, heartbeat, cancellation, pipe) ---
+echo "==> tools/agent-cli.sh supervision regressions"
+
+# Fallback: the answer is on stdout; every attempt start is on stderr.
+fb_stdout="$TMPD/fb.stdout"
+fb_stderr="$TMPD/fb.stderr"
+: > "$FB_LOG"
+PATH="$FB_SHIMS:$PATH" FB_LOG="$FB_LOG" FLEET_CLI_PIN_FILE="$FB_PIN" \
+  bash "$REPO_ROOT/tools/agent-cli.sh" anthory "coordinate plan" \
+  >"$fb_stdout" 2>"$fb_stderr"
+fb_split_rc=$?
+if [ "$fb_split_rc" -eq 0 ] \
+   && [ "$(cat "$fb_stdout")" = "response from gemini-pro-orchestrator-neon" ] \
+   && grep -q 'agent-cli: attempt 1/3 model=claude-opus-5-5-high started' "$fb_stderr" \
+   && grep -q 'agent-cli: attempt 2/3 model=gemini-pro-orchestrator started' "$fb_stderr" \
+   && grep -q 'agent-cli: attempt 3/3 model=gemini-pro-orchestrator-neon started' "$fb_stderr" \
+   && ! grep -q 'response from' "$fb_stderr"; then
+  PASS=$((PASS + 1)); echo "PASS  supervision: fallback answer on stdout, starts on stderr"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  supervision: fallback streams (rc=$fb_split_rc) stdout=[$(cat "$fb_stdout")] stderr=[$(tr '\n' '|' < "$fb_stderr")]"
+fi
+
+# Single-model routes also announce the model on stderr.
+sm_stderr="$TMPD/sm.stderr"
+PATH="$CLI_SHIMS:$PATH" FLEET_CLI_PIN_FILE="$CLI_PIN_FILE" \
+  bash "$REPO_ROOT/tools/agent-cli.sh" mark "single start" >/dev/null 2>"$sm_stderr"
+sm_rc=$?
+if [ "$sm_rc" -eq 0 ] && grep -q 'agent-cli: model=gemini-4-hydrogen-xhigh started' "$sm_stderr"; then
+  PASS=$((PASS + 1)); echo "PASS  supervision: single-model start line on stderr"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  supervision: single-model start (rc=$sm_rc) stderr=[$(tr '\n' '|' < "$sm_stderr")]"
+fi
+
+# A controllable shim for heartbeat, cancellation, and pipe-closure tests.
+SUP_SHIMS="${HOME}/.cache/fleet-cli-supervise.$$"
+SUP_PIN="$TMPD/supervise-sha256"
+mkdir -p "$SUP_SHIMS"
+chmod 700 "$SUP_SHIMS"
+cat > "$SUP_SHIMS/agy" <<'EOF'
+#!/usr/bin/env bash
+if [ -n "${SUP_PIDFILE:-}" ]; then printf '%s\n' "$$" > "$SUP_PIDFILE"; fi
+if [ -n "${SUP_CHILDPIDFILE:-}" ]; then
+  sleep 60 &
+  printf '%s\n' "$!" > "$SUP_CHILDPIDFILE"
+  wait
+fi
+sleep "${SUP_SLEEP:-0.4}"
+printf 'supervised answer\n'
+EOF
+chmod 755 "$SUP_SHIMS/agy"
+printf 'agy %s\n' "$(shasum -a 256 "$SUP_SHIMS/agy" | awk '{print $1}')" > "$SUP_PIN"
+trap 'rm -rf "$CLI_SHIMS" "$FB_SHIMS" "$SUP_SHIMS"; cleanup_fixtures' EXIT
+
+# Heartbeat uses the supervisor's bounded test seam, not a 30s wall clock.
+hb_stderr="$TMPD/hb.stderr"
+SUP_SLEEP=0.4 FLEET_CLI_HEARTBEAT_SEC=0.1 PATH="$SUP_SHIMS:$PATH" FLEET_CLI_PIN_FILE="$SUP_PIN" \
+  bash "$REPO_ROOT/tools/agent-cli.sh" anthory "heartbeat" >/dev/null 2>"$hb_stderr"
+hb_rc=$?
+if [ "$hb_rc" -eq 0 ] && grep -q 'still running: attempt 1/3 model=claude-opus-5-5-high elapsed=' "$hb_stderr"; then
+  PASS=$((PASS + 1)); echo "PASS  supervision: heartbeat line emitted while attempt runs"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  supervision: heartbeat (rc=$hb_rc) stderr=[$(tr '\n' '|' < "$hb_stderr")]"
+fi
+
+# Cancellation: the supervisor must kill the CLI and its child, and preserve the signal status.
+cancel_case() {
+  local sig="$1" want="$2" dir="$TMPD/cancel-$1"
+  mkdir -p "$dir"
+  SUP_PIDFILE="$dir/pid" SUP_CHILDPIDFILE="$dir/childpid" \
+    PATH="$SUP_SHIMS:$PATH" FLEET_CLI_PIN_FILE="$SUP_PIN" \
+    bash "$REPO_ROOT/tools/agent-cli.sh" anthory "cancel" >/dev/null 2>"$dir/err" &
+  local wrapper=$!
+  local i
+  for i in $(seq 1 50); do [ -s "$dir/pid" ] && break; sleep 0.1; done
+  kill "-$sig" "$wrapper"
+  wait "$wrapper"
+  local rc=$?
+  sleep 0.3
+  local shim_pid child_pid
+  shim_pid="$(cat "$dir/pid" 2>/dev/null || true)"
+  child_pid="$(cat "$dir/childpid" 2>/dev/null || true)"
+  if [ "$rc" -eq "$want" ] \
+     && { [ -z "$shim_pid" ] || ! kill -0 "$shim_pid" 2>/dev/null; } \
+     && { [ -z "$child_pid" ] || ! kill -0 "$child_pid" 2>/dev/null; }; then
+    PASS=$((PASS + 1)); echo "PASS  supervision: $sig exits $want and kills the CLI group"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL  supervision: $sig (rc=$rc want=$want shim=$shim_pid child=$child_pid) stderr=[$(tr '\n' '|' < "$dir/err")]"
+  fi
+}
+cancel_case TERM 143
+cancel_case INT 130
+
+# Pipe closure: a fast success must not wait on the heartbeat timer.
+pipe_start="$(python3 -c 'import time;print(time.time())')"
+pipe_out="$(SUP_SLEEP=0.2 PATH="$SUP_SHIMS:$PATH" FLEET_CLI_PIN_FILE="$SUP_PIN" \
+  bash "$REPO_ROOT/tools/agent-cli.sh" anthory "pipe" 2>/dev/null)"
+pipe_rc=$?
+pipe_end="$(python3 -c 'import time;print(time.time())')"
+pipe_secs="$(python3 -c "print('%.2f' % ($pipe_end - $pipe_start))")"
+if [ "$pipe_rc" -eq 0 ] && [ "$pipe_out" = "supervised answer" ] \
+   && python3 -c "import sys; sys.exit(0 if $pipe_secs < 5 else 1)"; then
+  PASS=$((PASS + 1)); echo "PASS  supervision: captured stdout closes promptly (${pipe_secs}s)"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  supervision: pipe closure (rc=$pipe_rc ${pipe_secs}s out=[$pipe_out])"
 fi
 
 # Stdin prompt channel works for valid main-session stdin and rejects option/subcommand/slash-command payloads

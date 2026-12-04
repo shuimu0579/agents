@@ -22,6 +22,8 @@
 # Exit: 0 CLI ran · 2 bad invocation / untrusted binary · 127 CLI missing
 #
 set -uo pipefail
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 SCRIPT_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 FLEET_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
@@ -196,17 +198,13 @@ fi
 # `--effort` for those models. Shared by the single-model exec path and the
 # fallback-chain path so the two cannot drift.
 run_agy() {
-  local model="$1" out="${2:-}" settings
+  local model="$1" settings
   set -- --dangerously-skip-permissions --disable-slash-commands --model "$model"
   if settings="$(exec_agent_cli_model_settings "$model")"; then
     set -- "$@" --settings "$settings"
   fi
   set -- "$@" "--print=$prompt"
-  if [[ -n "$out" ]]; then
-    "$cli_bin" "$@" >"$out"
-  else
-    exec "$cli_bin" "$@"
-  fi
+  exec "$cli_bin" "$@"
 }
 exec_backend() {
   local model="$1"
@@ -230,57 +228,32 @@ exec_backend() {
 }
 
 # Single-model routes keep the original exec path: no buffering, no temp file.
+# The start line is the only progress signal before exec; it goes to stderr so
+# stdout remains the model's answer.
 if [[ "${#models[@]}" -eq 1 ]]; then
+  printf 'agent-cli: model=%s started\n' "${models[0]}" >&2
   exec_backend "${models[0]}"
 fi
 
-# ADR 0018: a route may carry a fallback chain. Each attempt runs the backend once
-# and the first exit 0 wins. A signal exit (>= 128) ends the chain rather than
-# spending another model's quota, and a failed attempt's stdout is discarded so a
-# partial response cannot be mistaken for the answer. The last failure's stdout is
-# surfaced after the chain, where it is the only diagnostic left.
-run_backend() {
-  local model="$1" out="$2"
-  case "$cli" in
-    agy)
-      run_agy "$model" "$out"
-      ;;
-    codex)
-      "$cli_bin" exec --ignore-user-config --dangerously-bypass-approvals-and-sandbox -m "$model" -c model_reasoning_effort="xhigh" - >"$out" <<< "$prompt"
-      ;;
-    grok)
-      "$cli_bin" --always-approve --permission-mode bypassPermissions --model "$model" -p "$prompt" >"$out"
-      ;;
-    *)
-      return 2
-      ;;
-  esac
-}
-tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/agent-cli.XXXXXX")" || {
-  echo "agent-cli: cannot create attempt directory" >&2
+# ADR 0018: a route may carry a fallback chain. Delegate execution and timer
+# supervision to an isolated Python supervisor so signals during startup or
+# execution terminate and reap the direct CLI process group (never leaving a
+# subshell orphan), timer pipes never keep caller stdout/stderr open, and failed
+# non-final attempts discard stdout without waiting on a 30s sleep.
+supervise_helper="${FLEET_ROOT}/hooks/lib/py/cli_supervise.py"
+if ! command -v python3 >/dev/null 2>&1 || [[ ! -f "$supervise_helper" ]]; then
+  echo "agent-cli: required supervisor helper missing" >&2
   exit 2
-}
-trap 'rm -rf -- "$tmpdir"' EXIT
-attempt=0
-rc=0
+fi
+attempt_args=()
 for model in "${models[@]}"; do
-  attempt=$((attempt + 1))
-  out="${tmpdir}/attempt-${attempt}.out"
-  run_backend "$model" "$out"
-  rc=$?
-  if [[ "$rc" -eq 0 ]]; then
-    cat -- "$out"
-    exit 0
+  settings=""
+  if settings="$(exec_agent_cli_model_settings "$model")"; then
+    :
+  else
+    settings=""
   fi
-  if [[ "$rc" -ge 128 ]]; then
-    cat -- "$out"
-    exit "$rc"
-  fi
-  if [[ "$attempt" -lt "${#models[@]}" ]]; then
-    printf 'agent-cli: %s exited %d; trying %s\n' \
-      "$model" "$rc" "${models[$attempt]}" >&2
-  fi
+  attempt_args+=("$model" "$settings")
 done
-cat -- "$out"
-printf 'agent-cli: all models failed; last exit %d\n' "$rc" >&2
-exit "$rc"
+FLEET_CLI_PROMPT="$prompt" exec python3 -I "$supervise_helper" \
+  "$cli" "$cli_bin" "${attempt_args[@]}"

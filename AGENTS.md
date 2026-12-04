@@ -167,8 +167,8 @@ Column 5 of the contract is one of:
   for the mapped executor roles (`posca`, `vorenus`, `pullo`; ADR 0008 / 0016).
 - `orchestrator` — Write/Edit plus Bash with the executor allowlist, and standing
   git write authority including `push`/`reset --hard`/`clean` (ADR 0007). `anthory`
-  has its own bound `tools/agent-cli.sh anthory` route to agy Orchestrator (Neon)
-  (ADR 0015).
+  has its own bound `tools/agent-cli.sh anthory` route to agy Claude Opus 5.5
+  (High), with Orchestrator (Carbon) and Orchestrator (Neon) fallbacks (ADR 0018).
 
 ### External CLI first (ADR 0016)
 
@@ -186,6 +186,26 @@ CLI is missing/unauthenticated, and state the fallback. `model: inherit` is
 unchanged: this is a dispatch rule, not a model swap. The rule is instruction-level;
 the role's report should say whether the external call happened and what it
 contributed.
+
+### Long chained routes
+
+A chained route (`posca`, `anthory`) can legitimately run 6–10 minutes. Call it
+first, not after host-side reading; spending the opening minutes on local checks
+leaves too little budget for the chain. Launch it using the host tool's background
+execution option (or a foreground timeout of at least 10 minutes) and poll until the
+process exits — do not append shell `&` inside the command, because the Bash gate
+rejects shell metacharacters. All progress output goes to **stderr**: after
+resolving and verifying the CLI binary, the wrapper writes
+`agent-cli: attempt N/M model=... started` and then a per-attempt `still running`
+heartbeat every 30s while that attempt remains active (short attempts may complete
+without emitting a heartbeat). **stdout** stays buffered per attempt so it carries
+only the final answer; empty stdout while an attempt is running is expected, not a
+stall. Judge completion strictly by the wrapper's exit status, not by heartbeat
+activity. Do not fall back to the host model while the wrapper is still running,
+and keep ADR 0016's host-fallback conditions unchanged: fall back to the host model
+only when the task explicitly does not need the external model or the CLI is
+missing/unauthenticated (and state the fallback), not merely because a heartbeat
+stopped or an attempt exited non-zero.
 
 ### Bash policy
 
