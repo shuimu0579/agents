@@ -15,7 +15,7 @@ registration to be present.
 | `python3` | path canonicalization, executor script resolution, `_xixi` inode checks | attributed writes deny; executor `bash tests/*.sh` denies (fail closed); main-session approval checks still use lexical normalization |
 | `pbcopy` / `wl-copy` / `xclip` | `_xixi` clipboard delivery | delivery reports `⚠️ failed`; refinement still returned |
 | Hook registration in `~/.claude/settings.json` | Claude, all four hooks | **agents are unconstrained and every suite still passes** |
-| Hook registration in `~/.grok/hooks/agent-gates.json` | Grok (`compat.claude.hooks` is off, so the Claude file is not loaded) | same: unregistered hooks constrain nothing |
+| Hook registration in `~/.claude/settings.json` (Grok reads it through its Claude compatibility layer; a native `~/.grok/hooks/agent-gates.json` is optional) | Grok 2.0.15+; verify with `grok inspect --json` | same: unregistered hooks constrain nothing |
 | Codex + a current `~/.codex/agents/*.toml` mirror | Codex-side dispatch | Codex runs a stale agent definition |
 | Playwright (optional) | project test runs, not a fleet role | a project that uses Playwright supplies its own runner; the fleet has no dedicated E2E agent |
 
@@ -156,7 +156,7 @@ Column 5 of the contract is one of:
 
 - `review_only` — no `Bash`; Write/Edit/Bash are rejected by guardrails.
 - `review_cli` — review role with a default external model (ADR 0008). `Bash` is
-  declared, but only `bash /Users/suimu/.claude/agents/tools/agent-cli.sh <role> "<prompt>"`
+  declared, but only `bash /Users/suimumacmini/.claude/agents/tools/agent-cli.sh <role> "<prompt>"`
   (or `bash tools/agent-cli.sh <role> "<prompt>"` when `cwd` is physically the fleet
   root), with `<role>` bound to the attributed `agent_type`, is admitted; every other
   command denies with `rule:allowlist`. Write/Edit stay banned.
@@ -216,7 +216,7 @@ route and fallback chain as an explicit exception.
 
 - Review-only roles have no Bash; the gate denies them with `rule:review-only`.
 - `review_cli` roles (`mark`, `octavion`, `atia`) reach Bash only through
-  `bash /Users/suimu/.claude/agents/tools/agent-cli.sh <role> "<prompt>"` (`bash` only,
+  `bash /Users/suimumacmini/.claude/agents/tools/agent-cli.sh <role> "<prompt>"` (`bash` only,
   never `sh`; `<role>` must equal the attributed `agent_type`; symlinks and outside-fleet
   aliases are rejected). The wrapper resolves `agy`/`codex`/`grok` to a verified
   physical path outside `${FLEET_ROOT}` and `/tmp`, checks the binary's SHA-256
@@ -239,7 +239,7 @@ route and fallback chain as an explicit exception.
 - Executor roles (`posca`, `vorenus`, `pullo`) run only the allowlist: read commands,
   git read-only, test runners, `python3 -m unittest|json.tool`, this fleet's
   `tests/*.sh` scripts, and their own bound
-  `bash /Users/suimu/.claude/agents/tools/agent-cli.sh <role> "<prompt>"` route.
+  `bash /Users/suimumacmini/.claude/agents/tools/agent-cli.sh <role> "<prompt>"` route.
   Everything else is denied with `rule:allowlist`.
 - Write/Edit self-protection covers `hooks/`, `tests/`, `scripts/`, `tools/`, any
   `*.md` under the fleet root at any depth, live Claude/Grok settings, `rules/`,

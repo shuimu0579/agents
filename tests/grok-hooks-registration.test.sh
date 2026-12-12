@@ -2,8 +2,9 @@
 #
 # grok-hooks-registration.test.sh — asserts the Grok hook registration file
 # registers all four fleet gates with the expected matchers, timeouts and
-# failClosed setting. Skips when the file is absent, because a machine that
-# never uses Grok has no registration to check.
+# failClosed setting. When that file is absent but grok is installed, checks
+# the Claude-compatibility layer that Grok actually loads from settings.json.
+# Skips only when neither the native file nor a grok binary is present.
 #
 # Override the path with GROK_GATES for tests and alternate hosts.
 set -uo pipefail
@@ -14,13 +15,78 @@ GROK_GATES="${GROK_GATES:-$HOME/.grok/hooks/agent-gates.json}"
 
 echo "==> Grok hook registration ($GROK_GATES)"
 
-if [ ! -f "$GROK_GATES" ]; then
-  echo "    skip: registration file absent (no Grok on this machine)"
-  exit 0
-fi
 if ! command -v python3 >/dev/null 2>&1; then
   echo "FATAL: python3 required for grok-hooks-registration.test.sh" >&2
   exit 2
+fi
+
+if [ ! -f "$GROK_GATES" ]; then
+  if ! command -v grok >/dev/null 2>&1; then
+    echo "    skip: no native registration file and no grok binary"
+    exit 0
+  fi
+  echo "    no native registration file; checking Grok's Claude compatibility layer"
+  INSPECT="$(grok inspect --json 2>/dev/null)" || {
+    echo "FATAL: grok inspect --json failed" >&2
+    exit 2
+  }
+  RESULTS="$(
+  printf '%s' "$INSPECT" | python3 -I -c '
+import json
+import os
+import sys
+
+try:
+    doc = json.load(sys.stdin)
+except Exception as exc:  # noqa: BLE001 - reported as a test failure
+    print("bad\tinspect output is not valid JSON: %s" % exc)
+    raise SystemExit(0)
+
+hooks = doc.get("hooks") or []
+
+def names(matcher):
+    return {part.strip() for part in str(matcher or "").split("|") if part.strip()}
+
+def find(event, script):
+    hits = []
+    for hook in hooks:
+        if hook.get("event") != event:
+            continue
+        target = hook.get("target") or ""
+        if os.path.basename(target) == script:
+            hits.append(hook)
+    return hits
+
+checks = [
+    ("pre_tool_use", "restrict-bash-by-agent.sh", lambda m: "Bash" in names(m)),
+    ("pre_tool_use", "restrict-mutator-write.sh", lambda m: {"Write", "Edit"} <= names(m)),
+    ("pre_tool_use", "restrict-write.sh", lambda m: "Write" in names(m)),
+    ("post_tool_use", "copy-on-write.sh", lambda m: "Write" in names(m)),
+]
+
+for event, script, covers in checks:
+    hits = find(event, script)
+    print(("ok" if len(hits) == 1 else "bad") + "\t%s loaded under %s exactly once" % (script, event))
+    if len(hits) == 1:
+        matcher = hits[0].get("matcher")
+        print(("ok" if covers(matcher) else "bad") + "\t%s matcher %r covers the required tool names" % (script, matcher))
+
+errors = doc.get("load_errors") or []
+print(("ok" if not errors else "bad") + "\tno Grok hook load errors")
+'
+  )"
+  CPASS=0
+  CFAIL=0
+  while IFS=$'\t' read -r verdict message; do
+    case "$verdict" in
+      ok)  CPASS=$((CPASS + 1)); echo "PASS  $message" ;;
+      bad) CFAIL=$((CFAIL + 1)); echo "FAIL  $message" >&2 ;;
+    esac
+  done <<< "$RESULTS"
+  echo
+  echo "==> result: $CPASS passed, $CFAIL failed"
+  [ "$CFAIL" -eq 0 ]
+  exit $?
 fi
 
 PASS=0

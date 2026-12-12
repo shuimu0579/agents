@@ -15,7 +15,8 @@
 #
 # Canonical path (git): ~/.claude/agents/hooks/restrict-bash-by-agent.sh
 # Register in the host that actually loads hooks. Claude: settings.json.
-# Grok: ~/.grok/hooks/agent-gates.json (compat.claude.hooks is off).
+# Grok: settings.json via its Claude compatibility layer (verified 2.0.15+);
+# a native ~/.grok/hooks/agent-gates.json is optional.
 # This file existing does not register the hook. MUST stay executable (chmod 755).
 #
 # Field names: Claude sends agent_type / tool_input / session_id.

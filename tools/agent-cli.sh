@@ -4,7 +4,7 @@
 # The fleet's Bash gate never admits agy/codex/grok directly: each of them is an
 # agentic CLI that can write files and run commands, so a raw allowlist entry would
 # be an arbitrary-execution grant. Instead the gate admits exactly one shape —
-#   bash /Users/suimu/.claude/agents/tools/agent-cli.sh <role> <prompt words...>
+#   bash /Users/suimumacmini/.claude/agents/tools/agent-cli.sh <role> <prompt words...>
 # (or `bash tools/agent-cli.sh <role> <prompt words...>` when cwd is the fleet root)
 # with `<role>` bound to the attributed caller, and this script owns the CLI, the
 # model, and the permission flags (ADR 0017). Agents cannot pass extra flags; there

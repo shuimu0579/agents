@@ -45,7 +45,7 @@ acceptable and approved the bound route (2026-11-23).
   lists it in `exec_agent_cli_roles`.
 * The existing gate helpers carry the route with no new code: `exec_is_agent_cli`
   already requires `role == caller` and a mapped role, so
-  `bash /Users/suimu/.claude/agents/tools/agent-cli.sh anthory "<prompt>"` is
+  `bash /Users/suimumacmini/.claude/agents/tools/agent-cli.sh anthory "<prompt>"` is
   admitted, while cross-role calls and `sh` are still denied with `rule:allowlist`.
 * The wrapper's CLI pin, model, safety flags, prompt channel and prompt validation
   are unchanged. `pullo` remains unmapped and is still denied its own route.

@@ -47,7 +47,7 @@ mapping had nowhere to run until the gate admitted a route.
 ## Decision Outcome
 
 * New file `tools/agent-cli.sh`, invoked via `bash` with its **absolute** fleet
-  path: `bash /Users/suimu/.claude/agents/tools/agent-cli.sh <role> "<prompt>"`.
+  path: `bash /Users/suimumacmini/.claude/agents/tools/agent-cli.sh <role> "<prompt>"`.
   The relative form is refused (audit B4): a relative path resolves against the
   hook process's working directory, not the event's execution directory, so the
   authorization and the execution could name different files. Any symlink in the
@@ -138,7 +138,7 @@ mapping had nowhere to run until the gate admitted a route.
 * **Tokenizer constraints on the prompt argument.** Because the PreToolUse Bash gate
   tokenizes commands with `sec_cmd_tokenize` (which rejects shell metacharacters,
   newlines, `$`, backticks, and word-initial `~`), agents must invoke the wrapper via
-  its literal absolute path `/Users/suimu/.claude/agents/tools/agent-cli.sh` and pass
+  its literal absolute path `/Users/suimumacmini/.claude/agents/tools/agent-cli.sh` and pass
   a single-line plain prompt argument without shell metacharacters.
 * `codex -m gpt-6.2-sol` and `grok` require credentials the host must supply; a
   missing login surfaces as the CLI's own error, not a gate decision.
