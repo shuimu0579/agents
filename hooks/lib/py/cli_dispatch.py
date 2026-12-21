@@ -1,0 +1,1324 @@
+"""Unified external-CLI resolver, pin verifier, flag builder, and supervisor.
+
+Replaces cli_resolve.py, cli_verify_pin.py, cli_supervise.py, and duplicate
+backend flag logic (C05, C06, C09, F06, F07, F13, F14, F15, F18, F25, F28).
+
+Modes:
+  --resolve <fleet_root> <backend>
+      Print trusted physical path for <backend>; exit 0 / 126 / 127.
+  --hash-pin <fleet_root> <backend>
+      Resolve, open ONCE with O_NOFOLLOW, validate trust chain & fstat, and
+      print "<backend> <sha256>"; exit 0 / 126 / 127.
+  <fleet_root> <role> [prompt words...]
+      Validate cross-table policy (contract + routes) & prompt, supervise every
+      route (single or multi-attempt) with anonymous fds, snapshot clean workspace
+      before final pin check, and emit redacted failure tail summaries.
+"""
+import hashlib
+import json
+import math
+import os
+import re
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+_PY_DIR = os.path.dirname(os.path.realpath(__file__))
+if _PY_DIR not in sys.path:
+    sys.path.insert(0, _PY_DIR)
+
+from policy import (  # noqa: E402
+    VALID_BACKENDS,
+    PolicyError,
+    load_fleet_policy,
+)
+
+MAX_PROMPT_BYTES = 16384
+DEFAULT_STDIN_TIMEOUT_SEC = 2.0
+DEFAULT_HEARTBEAT_SEC = 30.0
+GIT_SNAPSHOT_TIMEOUT_SEC = 10.0
+MAX_UNTRACKED_HASH_BYTES = 50 * 1024 * 1024
+READONLY_DENY_RULES = ["write_file(*)", "edit_file(*)", "command(*)"]
+GROK_READONLY_TOOLS = "read_file,grep,list_dir"
+
+# ADR 0019: agy Orchestrator models take planner/executor effort via --settings.
+MODEL_SETTINGS = {
+    "gemini-pro-orchestrator-neon": {
+        "orchestrator": {
+            "planner": "Gemini Neon (XHigh)",
+            "executor": "Gemini Helium (XHigh)",
+        }
+    }
+}
+
+SPAWN_ERROR_SENTINEL = -1
+TIMEOUT_RC = 124
+PERMANENT_EXIT_CODES = frozenset({2, 126, 127})
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+SECRET_PATTERNS = (
+    re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,;\"']+"),
+    re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(
+        r"\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{10,}|"
+        r"gh[pousr]_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}|"
+        r"AIza[0-9A-Za-z_-]{16,}|ya29\.[0-9A-Za-z._-]{10,})"
+    ),
+    re.compile(
+        r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
+        r"refresh[_-]?token|private[_-]?key|token|secret|password)[\"']?\s*[:=]\s*)"
+        r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,'\";}]+)"
+    ),
+)
+GIT_ALLOWED_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "LOGNAME")
+
+
+def _cf(value):
+    return value.casefold() if sys.platform == "darwin" else value
+
+
+def _write_stderr(text, nonblocking=False):
+    data = text.encode("utf-8", errors="replace")
+    if not nonblocking:
+        try:
+            sys.stderr.buffer.write(data)
+            sys.stderr.buffer.flush()
+        except OSError:
+            pass
+        return
+    try:
+        fd = sys.stderr.fileno()
+        view = memoryview(data)
+        written = 0
+        deadline = time.monotonic() + 0.05
+        while written < len(view):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            _, ready, _ = select.select([], [fd], [], rem)
+            if not ready:
+                break
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                break
+            written += n
+    except (OSError, ValueError):
+        pass
+
+
+def _dev_ino(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _forbidden_roots(fleet_root):
+    raw_roots = [
+        fleet_root,
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+    ]
+    roots = []
+    root_ids = set()
+    for r in raw_roots:
+        if not r:
+            continue
+        for cand in (r, os.path.realpath(r)):
+            if cand not in roots:
+                roots.append(cand)
+            ident = _dev_ino(cand)
+            if ident is not None:
+                root_ids.add(ident)
+    return roots, root_ids
+
+
+def is_under_forbidden(path, fleet_root):
+    """Check both casefolded lexical prefixes and APFS ancestor inodes (F14)."""
+    roots, root_ids = _forbidden_roots(fleet_root)
+    for cand in (path, os.path.realpath(path)):
+        cand_cf = _cf(cand)
+        for root in roots:
+            root_cf = _cf(root).rstrip(os.sep)
+            if cand_cf == root_cf or cand_cf.startswith(root_cf + os.sep):
+                return True
+        cur = cand
+        while True:
+            if os.path.lexists(cur):
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        while True:
+            ident = _dev_ino(cur)
+            if ident is not None and ident in root_ids:
+                return True
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    return False
+
+
+def _mode_trusted(st, uid):
+    if st.st_mode & stat.S_IWOTH:
+        return False
+    if st.st_uid not in (uid, 0):
+        return False
+    # Reject group-writable non-root-owned objects; allow macOS root:admin 0775.
+    if (st.st_mode & stat.S_IWGRP) and st.st_uid != 0:
+        return False
+    return True
+
+
+def _stat_trusted_file(st, uid):
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    return _mode_trusted(st, uid)
+
+
+def chain_trusted(real, uid):
+    """Validate file plus every ancestor all the way to '/'."""
+    try:
+        st = os.stat(real)
+    except OSError:
+        return False
+    if not _stat_trusted_file(st, uid):
+        return False
+    current = os.path.dirname(real)
+    for _ in range(64):
+        try:
+            dst = os.stat(current)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(dst.st_mode) or not _mode_trusted(dst, uid):
+            return False
+        parent = os.path.dirname(current)
+        if parent == current:
+            return True
+        current = parent
+    return False
+
+
+def resolve_cli_bin(fleet_root, name, raw_path=None, home=None):
+    """Resolve vendor CLI to a trusted physical path. Returns (path, rc)."""
+    if name not in VALID_BACKENDS:
+        _write_stderr(f"agent-cli: unknown backend {name}\n")
+        return None, 126
+    if raw_path is None:
+        raw_path = os.environ.get("PATH", "")
+    if home is None:
+        home = os.environ.get("HOME", "")
+
+    search_dirs = []
+    for entry in raw_path.split(os.pathsep):
+        if entry and os.path.isabs(entry):
+            search_dirs.append(entry)
+    for std_dir in (
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        os.path.join(home, ".local", "bin") if home else "",
+        "/usr/bin",
+        "/bin",
+    ):
+        if std_dir and os.path.isabs(std_dir) and std_dir not in search_dirs:
+            search_dirs.append(std_dir)
+
+    uid = os.getuid()
+    for directory in search_dirs:
+        candidate = os.path.join(directory, name)
+        if not os.path.exists(candidate) and not os.path.islink(candidate):
+            continue
+        if not os.access(candidate, os.X_OK):
+            continue
+        abs_cand = os.path.abspath(candidate)
+        real = os.path.realpath(candidate)
+        if is_under_forbidden(abs_cand, fleet_root) or is_under_forbidden(real, fleet_root):
+            _write_stderr(
+                f"agent-cli: refusing untrusted executable path for {name}: {abs_cand} -> {real}\n"
+            )
+            return None, 126
+        if not chain_trusted(real, uid):
+            _write_stderr(
+                f"agent-cli: refusing untrusted executable path for {name}: {real}\n"
+            )
+            return None, 126
+        return real, 0
+    return None, 127
+
+
+def _open_and_hash_trusted(fleet_root, backend, bin_path):
+    """Single-open O_NOFOLLOW + fstat + trust-chain + SHA-256 (F14)."""
+    fleet_real = os.path.realpath(fleet_root)
+    uid = os.getuid()
+    try:
+        real = os.path.realpath(bin_path)
+    except OSError:
+        _write_stderr(f"agent-cli: refusing untrusted executable path for {backend}: {bin_path}\n")
+        return None
+    if is_under_forbidden(real, fleet_real) or not chain_trusted(real, uid):
+        _write_stderr(f"agent-cli: refusing untrusted executable path for {backend}: {real}\n")
+        return None
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        _write_stderr(f"agent-cli: refusing untrusted executable path for {backend}: {real} ({exc})\n")
+        return None
+    try:
+        st = os.fstat(fd)
+        if not _stat_trusted_file(st, uid):
+            _write_stderr(f"agent-cli: refusing untrusted executable file for {backend}: {real}\n")
+            return None
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        return real, digest.hexdigest()
+    except OSError as exc:
+        _write_stderr(f"agent-cli: failed to read executable {real} ({exc})\n")
+        return None
+    finally:
+        os.close(fd)
+
+
+def _read_pin_manifest(pin_path):
+    """Open tools/cli-sha256 with O_NOFOLLOW|O_NONBLOCK, verify regular file, reject duplicates."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(pin_path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        chunks = []
+        total = 0
+        while total <= 65536:
+            try:
+                chunk = os.read(fd, 8192)
+            except BlockingIOError:
+                return None
+            if not chunk:
+                break
+            total += len(chunk)
+            chunks.append(chunk)
+        if total > 65536:
+            return None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+    try:
+        text = b"".join(chunks).decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+
+    pins = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            return None
+        backend, digest = parts[0], parts[1].lower()
+        if backend not in VALID_BACKENDS or backend in pins:
+            return None
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            return None
+        pins[backend] = digest
+    return pins
+
+
+def verify_pin(fleet_root, backend, bin_path):
+    """Verify binary against tools/cli-sha256 from a single O_NOFOLLOW descriptor (F09, F14)."""
+    pin_path = os.path.join(fleet_root, "tools", "cli-sha256")
+    fleet_real = os.path.realpath(fleet_root)
+
+    pins = _read_pin_manifest(pin_path)
+    if pins is None:
+        _write_stderr(f"agent-cli: cannot read or validate pin file {pin_path}\n")
+        return False
+    expected = pins.get(backend)
+    if expected is None:
+        _write_stderr(f"agent-cli: no sha256 pin for {backend} in {pin_path}\n")
+        return False
+
+    hashed = _open_and_hash_trusted(fleet_real, backend, bin_path)
+    if hashed is None:
+        return False
+    real, actual = hashed
+    if actual != expected:
+        _write_stderr(
+            f"agent-cli: sha256 mismatch for {real}: expected {expected} actual {actual}\n"
+            "If the CLI was upgraded deliberately, re-pin it:\n"
+            f"  bash {fleet_real}/tools/pin-clis.sh\n"
+        )
+        return False
+    return True
+
+
+def _parse_bounded_float_env(name, default, lo, hi):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val < lo or val > hi:
+        return default
+    return val
+
+
+def _parse_strict_float_env(name, default, lo, hi):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} (expected finite number in [{lo}, {hi}])")
+    if not math.isfinite(val) or val < lo or val > hi:
+        raise ValueError(f"{name}={raw!r} (expected finite number in [{lo}, {hi}])")
+    return val
+
+
+def read_bounded_stdin():
+    """Read UTF-8 prompt from stdin with monotonic timeout and 16384-byte cap (F28)."""
+    deadline_sec = _parse_bounded_float_env(
+        "FLEET_CLI_STDIN_TIMEOUT_SEC", DEFAULT_STDIN_TIMEOUT_SEC, 0.1, 30.0
+    )
+    buf = bytearray()
+    start = time.monotonic()
+    try:
+        fd = sys.stdin.fileno()
+        os.fstat(fd)
+    except (OSError, ValueError):
+        return None, "io"
+
+    while len(buf) <= MAX_PROMPT_BYTES:
+        remaining = deadline_sec - (time.monotonic() - start)
+        if remaining <= 0:
+            return None, "io"
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except InterruptedError:
+            continue
+        except (OSError, ValueError):
+            return None, "io"
+        if not ready:
+            return None, "io"
+        try:
+            chunk = os.read(fd, (MAX_PROMPT_BYTES + 1) - len(buf))
+        except BlockingIOError:
+            continue
+        except InterruptedError:
+            continue
+        except OSError:
+            return None, "io"
+        if not chunk:
+            break
+        buf.extend(chunk)
+
+    if len(buf) > MAX_PROMPT_BYTES:
+        return None, "too-long"
+    if b"\x00" in buf:
+        return None, "io"
+    try:
+        text = buf.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None, "io"
+    text = text.rstrip("\r\n")
+    if not text.strip():
+        return None, "empty"
+    return text, None
+
+
+def validate_prompt(prompt):
+    """Validate prompt UTF-8 byte cap and disallow option/slash/blank shapes (F28)."""
+    try:
+        encoded = prompt.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        _write_stderr("agent-cli: prompt is not valid UTF-8\n")
+        return False
+    if len(encoded) > MAX_PROMPT_BYTES:
+        _write_stderr(f"agent-cli: prompt exceeds {MAX_PROMPT_BYTES} bytes\n")
+        return False
+    if not prompt.strip():
+        _write_stderr("agent-cli: empty prompt\n")
+        return False
+    trimmed = prompt.lstrip()
+    if trimmed.startswith("-") or trimmed.startswith("/"):
+        _write_stderr("agent-cli: option, slash-command, or blank prompt refused\n")
+        return False
+    return True
+
+
+def build_backend_cmd(backend, cli_bin, model, access_mode, prompt):
+    """Single source of truth for role/access_mode-scoped CLI flags (F06, F18)."""
+    if backend == "agy":
+        settings_obj = {}
+        if model in MODEL_SETTINGS:
+            settings_obj = json.loads(json.dumps(MODEL_SETTINGS[model]))
+        if access_mode == "readonly":
+            settings_obj["permissions"] = {"deny": list(READONLY_DENY_RULES)}
+            return [
+                cli_bin,
+                "--sandbox",
+                "--disable-slash-commands",
+                "--model",
+                model,
+                "--settings",
+                json.dumps(settings_obj, separators=(",", ":")),
+                f"--print={prompt}",
+            ]
+        cmd = [
+            cli_bin,
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--model",
+            model,
+        ]
+        if settings_obj:
+            cmd.extend(["--settings", json.dumps(settings_obj, separators=(",", ":"))])
+        cmd.append(f"--print={prompt}")
+        return cmd
+
+    if backend == "codex":
+        sandbox_args = (
+            ["-s", "read-only"]
+            if access_mode == "readonly"
+            else ["--dangerously-bypass-approvals-and-sandbox"]
+        )
+        return [
+            cli_bin,
+            "exec",
+            "--ignore-user-config",
+            *sandbox_args,
+            "-m",
+            model,
+            "-c",
+            "model_reasoning_effort=xhigh",
+            "-",
+        ]
+
+    if backend == "grok":
+        if access_mode == "readonly":
+            return [
+                cli_bin,
+                "--sandbox",
+                "read-only",
+                "--tools",
+                GROK_READONLY_TOOLS,
+                "--model",
+                model,
+                "-p",
+                prompt,
+            ]
+        return [
+            cli_bin,
+            "--always-approve",
+            "--permission-mode",
+            "bypassPermissions",
+            "--model",
+            model,
+            "-p",
+            prompt,
+        ]
+
+    return None
+
+
+def _clean_git_env():
+    env = {}
+    for k in GIT_ALLOWED_ENV_KEYS:
+        if k in os.environ:
+            env[k] = os.environ[k]
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def _trusted_git_bin():
+    uid = os.getuid()
+    for cand in ("/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"):
+        if not os.path.isfile(cand) or not os.access(cand, os.X_OK):
+            continue
+        try:
+            real = os.path.realpath(cand)
+            st = os.stat(real)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and chain_trusted(real, uid):
+            return real
+    return None
+
+
+def _git_cmd_prefix(git_bin):
+    return [
+        git_bin,
+        "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.sshCommand=false",
+        "-c", "core.autocrlf=false",
+        "-c", "diff.external=",
+        "-c", "diff.textconv=",
+        "-c", "core.pager=cat",
+    ]
+
+
+def _run_git_bytes(git_bin, args, cwd, env, timeout=GIT_SNAPSHOT_TIMEOUT_SEC):
+    try:
+        r = subprocess.run(
+            _git_cmd_prefix(git_bin) + args,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+        return r.returncode, r.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None, b""
+
+
+def _hash_git_stream(git_bin, args, cwd, env, timeout=GIT_SNAPSHOT_TIMEOUT_SEC):
+    """Stream git command stdout directly into SHA-256 without buffering full diffs."""
+    try:
+        proc = subprocess.Popen(
+            _git_cmd_prefix(git_bin) + args,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+
+    digest = hashlib.sha256()
+    timed_out = [False]
+
+    def _on_timeout():
+        timed_out[0] = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, _on_timeout)
+    timer.start()
+    try:
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+        rc = proc.wait()
+    except OSError:
+        try:
+            proc.kill()
+            proc.wait()
+        except OSError:
+            pass
+        return None
+    finally:
+        timer.cancel()
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+    if timed_out[0] or rc != 0:
+        return None
+    return digest.hexdigest()
+
+
+def _snapshot_workspace(cwd):
+    """Capture hardened workspace fingerprint before/after mutating attempt (F07)."""
+    git_bin = _trusted_git_bin()
+    if not git_bin:
+        return ("nongit", "git-unavailable")
+    env = _clean_git_env()
+
+    rc, top_out = _run_git_bytes(git_bin, ["rev-parse", "--show-toplevel"], cwd, env)
+    if rc is None or rc != 0 or not top_out:
+        return ("nongit", "not-git")
+    toplevel = os.fsdecode(top_out[:-1] if top_out.endswith(b"\n") else top_out)
+    if not toplevel:
+        return ("nongit", "empty-toplevel")
+
+    # Distinguish true unborn HEAD, detached HEAD, symbolic branch, and repo errors.
+    hrc, head_out = _run_git_bytes(git_bin, ["rev-parse", "--verify", "-q", "HEAD"], toplevel, env)
+    sym_rc, sym_out = _run_git_bytes(git_bin, ["symbolic-ref", "-q", "HEAD"], toplevel, env)
+    if hrc == 0:
+        head = os.fsdecode(head_out[:-1] if head_out.endswith(b"\n") else head_out)
+        if sym_rc == 0:
+            head_ref = os.fsdecode(sym_out[:-1] if sym_out.endswith(b"\n") else sym_out)
+        elif sym_rc == 1:
+            head_ref = "DETACHED"
+        else:
+            return ("unsafe", "head-error")
+    elif hrc == 1:
+        if sym_rc != 0:
+            return ("unsafe", "head-error")
+        head = "UNBORN"
+        head_ref = os.fsdecode(sym_out[:-1] if sym_out.endswith(b"\n") else sym_out)
+    else:
+        return ("unsafe", "head-error")
+
+    # Reject submodules/gitlinks and index flags (assume-unchanged / skip-worktree)
+    # that can hide workspace mutations from ordinary diff/status checks.
+    src, ls_stage = _run_git_bytes(git_bin, ["ls-files", "-s", "-z"], toplevel, env)
+    if src is None or src != 0:
+        return ("unsafe", "index-error")
+    for entry in ls_stage.split(b"\x00"):
+        if entry.startswith(b"160000 "):
+            return ("unsafe", "submodule-present")
+
+    vrc, ls_flags = _run_git_bytes(git_bin, ["ls-files", "-v", "-z"], toplevel, env)
+    if vrc is None or vrc != 0:
+        return ("unsafe", "index-flag-error")
+    for entry in ls_flags.split(b"\x00"):
+        if not entry:
+            continue
+        flag_char = entry[:1]
+        if flag_char in b"abcdefghijklmnopqrstuvwxyzS":
+            return ("unsafe", "hidden-index-flag")
+
+    status_hash = _hash_git_stream(git_bin, ["status", "--porcelain=v1", "--ignored=matching", "-z"], toplevel, env)
+    diff_wt = _hash_git_stream(git_bin, ["diff", "--no-ext-diff", "--no-textconv", "--binary"], toplevel, env)
+    diff_idx = _hash_git_stream(git_bin, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary"], toplevel, env)
+    urc, untracked_out = _run_git_bytes(git_bin, ["ls-files", "--others", "-z"], toplevel, env)
+    if status_hash is None or diff_wt is None or diff_idx is None or urc is None or urc != 0:
+        return ("unsafe", "git-command-error")
+
+    untracked_sigs = []
+    hashed_bytes = 0
+    for raw_rel in sorted(p for p in untracked_out.split(b"\x00") if p):
+        rel = os.fsdecode(raw_rel)
+        if rel == ".git" or rel.endswith("/.git") or "/.git/" in rel:
+            return ("unsafe", "nested-git-repo")
+        full = os.path.join(toplevel, rel)
+        try:
+            lst = os.lstat(full)
+        except OSError:
+            return ("unsafe", "untracked-lstat-error")
+        mode = stat.S_IMODE(lst.st_mode)
+        if stat.S_ISLNK(lst.st_mode):
+            try:
+                lnk = os.readlink(full)
+            except OSError:
+                return ("unsafe", "untracked-readlink-error")
+            untracked_sigs.append((rel, "symlink", mode, lst.st_mtime_ns, lnk))
+        elif stat.S_ISREG(lst.st_mode):
+            if hashed_bytes + lst.st_size > MAX_UNTRACKED_HASH_BYTES:
+                return ("unsafe", "untracked-budget-exceeded")
+            try:
+                fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            except OSError:
+                return ("unsafe", "untracked-open-error")
+            try:
+                st1 = os.fstat(fd)
+                if not stat.S_ISREG(st1.st_mode):
+                    return ("unsafe", "untracked-type-changed")
+                if st1.st_dev != lst.st_dev or st1.st_ino != lst.st_ino:
+                    return ("unsafe", "untracked-raced")
+                if hashed_bytes + st1.st_size > MAX_UNTRACKED_HASH_BYTES:
+                    return ("unsafe", "untracked-budget-exceeded")
+                h = hashlib.sha256()
+                file_bytes = 0
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    file_bytes += len(chunk)
+                    if hashed_bytes + file_bytes > MAX_UNTRACKED_HASH_BYTES:
+                        return ("unsafe", "untracked-budget-exceeded")
+                    h.update(chunk)
+                st2 = os.fstat(fd)
+                if (
+                    st1.st_dev != st2.st_dev
+                    or st1.st_ino != st2.st_ino
+                    or st1.st_size != st2.st_size
+                    or st1.st_mtime_ns != st2.st_mtime_ns
+                    or st1.st_mode != st2.st_mode
+                ):
+                    return ("unsafe", "untracked-raced")
+                digest_val = h.hexdigest()
+                hashed_bytes += file_bytes
+                untracked_sigs.append((rel, "reg", stat.S_IMODE(st2.st_mode), st2.st_size, st2.st_mtime_ns, digest_val))
+            except OSError:
+                return ("unsafe", "untracked-read-error")
+            finally:
+                os.close(fd)
+        else:
+            return ("unsafe", "untracked-special-file")
+
+    return (
+        "git",
+        {
+            "toplevel": toplevel,
+            "head": head,
+            "head_ref": head_ref,
+            "status": status_hash,
+            "diff": diff_wt,
+            "staged": diff_idx,
+            "untracked": tuple(untracked_sigs),
+        },
+    )
+
+
+def _snapshot_changes(before, after):
+    if before[0] != "git" or after[0] != "git":
+        return ["repo-state"]
+    b, a = before[1], after[1]
+    return [k for k in ("toplevel", "head", "head_ref", "status", "diff", "staged", "untracked") if b[k] != a[k]]
+
+
+def _drain_pipe(fd):
+    while True:
+        try:
+            chunk = os.read(fd, 1024)
+            if not chunk:
+                break
+        except (BlockingIOError, OSError):
+            break
+
+
+def _killpg_safe(pgid, sig):
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def _child_exited_nowait(pid):
+    try:
+        res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        return res is not None and res.si_pid == pid
+    except ChildProcessError:
+        return True
+
+
+def _reap_process_group(child, wake_r, grace_sec=1.0, force_term=True):
+    """Terminate the child's process group safely and reap leader (F13)."""
+    if child is None or child.returncode is not None:
+        return
+    pgid = child.pid
+    if force_term:
+        _killpg_safe(pgid, signal.SIGTERM)
+
+    has_waitid = hasattr(os, "waitid") and hasattr(os, "WEXITED") and hasattr(os, "WNOWAIT")
+    deadline = time.monotonic() + grace_sec
+
+    if has_waitid:
+        exited = False
+        try:
+            while True:
+                if _child_exited_nowait(child.pid):
+                    exited = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    ready, _, _ = select.select([wake_r], [], [], min(remaining, 0.05))
+                    if ready:
+                        _drain_pipe(wake_r)
+                except InterruptedError:
+                    pass
+        except OSError:
+            _killpg_safe(pgid, signal.SIGKILL)
+        if not exited:
+            _killpg_safe(pgid, signal.SIGKILL)
+        elif _killpg_safe(pgid, 0):
+            _killpg_safe(pgid, signal.SIGTERM)
+            settle_deadline = time.monotonic() + 0.1
+            while time.monotonic() < settle_deadline:
+                if not _killpg_safe(pgid, 0):
+                    break
+                time.sleep(0.01)
+            _killpg_safe(pgid, signal.SIGKILL)
+        try:
+            child.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            _killpg_safe(pgid, signal.SIGKILL)
+            try:
+                child.wait()
+            except OSError:
+                pass
+        return
+
+    # Non-waitid fallback: wait boundedly, escalate to SIGKILL on pgid, then reap.
+    try:
+        while time.monotonic() < deadline:
+            if child.poll() is not None:
+                _killpg_safe(pgid, signal.SIGTERM)
+                time.sleep(0.05)
+                _killpg_safe(pgid, signal.SIGKILL)
+                return
+            try:
+                ready, _, _ = select.select([wake_r], [], [], min(deadline - time.monotonic(), 0.05))
+                if ready:
+                    _drain_pipe(wake_r)
+            except InterruptedError:
+                pass
+    except OSError:
+        pass
+    _killpg_safe(pgid, signal.SIGKILL)
+    try:
+        child.wait(timeout=1.0)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            child.wait()
+        except OSError:
+            pass
+
+
+def _copy_fd_to_stdout(out_f):
+    """Copy anonymous buffered output fd to stdout. Returns False on failure (F13)."""
+    if out_f is None or out_f.closed:
+        _write_stderr("agent-cli: missing attempt output descriptor\n", nonblocking=True)
+        return False
+    try:
+        out_f.seek(0)
+        while True:
+            chunk = out_f.read(65536)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+        return True
+    except BrokenPipeError:
+        return True
+    except OSError as exc:
+        _write_stderr(f"agent-cli: failed to write response to stdout ({exc})\n", nonblocking=True)
+        return False
+
+
+def _redact_secrets(text):
+    cleaned = ANSI_ESCAPE_RE.sub("", text)
+    for pat in SECRET_PATTERNS:
+        if pat.groups >= 1:
+            cleaned = pat.sub(r"\1[REDACTED]", cleaned)
+        else:
+            cleaned = pat.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+def _tail_summary_fd(out_f):
+    """Extract redacted, sanitized last non-empty line (max 200 chars) (F25)."""
+    if out_f is None or out_f.closed:
+        return "<empty>"
+    try:
+        out_f.seek(0, os.SEEK_END)
+        size = out_f.tell()
+        if size <= 0:
+            return "<empty>"
+        truncated = size > 65536
+        out_f.seek(size - 65536 if truncated else 0)
+        data = out_f.read()
+    except OSError:
+        return "<unreadable>"
+    if truncated:
+        nl = data.find(b"\n")
+        if nl == -1:
+            return "<redacted-oversized-line>"
+        data = data[nl + 1 :]
+    text = data.decode("utf-8", errors="replace")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return "<empty>"
+    raw_last = _redact_secrets(lines[-1])
+    last = "".join(ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in raw_last).strip()
+    if len(last) > 200:
+        last = last[:197] + "..."
+    return last or "<empty>"
+
+
+def _exit_status(rc):
+    return rc if rc >= 0 else 128 + (-rc)
+
+
+def _supervise_attempt(
+    cmd,
+    out_f,
+    attempt,
+    total,
+    model,
+    in_f,
+    heartbeat_sec,
+    attempt_timeout_sec,
+    wake_r,
+    get_cancel_sig,
+):
+    if get_cancel_sig() is not None:
+        return None
+    if total == 1:
+        _write_stderr(f"agent-cli: model={model} started\n", nonblocking=True)
+    else:
+        _write_stderr(f"agent-cli: attempt {attempt}/{total} model={model} started\n", nonblocking=True)
+    if get_cancel_sig() is not None:
+        return None
+
+    started = time.monotonic()
+    next_hb = started + heartbeat_sec
+    timeout_at = (started + attempt_timeout_sec) if attempt_timeout_sec > 0 else None
+
+    try:
+        if in_f is not None:
+            in_f.seek(0)
+        child = subprocess.Popen(
+            cmd,
+            stdin=in_f if in_f is not None else subprocess.DEVNULL,
+            stdout=out_f,
+            stderr=None,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        _write_stderr(f"agent-cli: failed to execute backend ({exc})\n", nonblocking=True)
+        return SPAWN_ERROR_SENTINEL
+
+    has_waitid = hasattr(os, "waitid") and hasattr(os, "WEXITED") and hasattr(os, "WNOWAIT")
+    reaped = False
+    try:
+        while True:
+            if get_cancel_sig() is not None:
+                _reap_process_group(child, wake_r, force_term=True)
+                reaped = True
+                return None
+
+            now = time.monotonic()
+            if has_waitid:
+                if _child_exited_nowait(child.pid):
+                    _reap_process_group(child, wake_r, force_term=True)
+                    reaped = True
+                    return _exit_status(child.returncode if child.returncode is not None else 0)
+            else:
+                child_rc = child.poll()
+                if child_rc is not None:
+                    _killpg_safe(child.pid, signal.SIGTERM)
+                    time.sleep(0.05)
+                    _killpg_safe(child.pid, signal.SIGKILL)
+                    reaped = True
+                    return _exit_status(child_rc)
+
+            if timeout_at is not None and now >= timeout_at:
+                _write_stderr(
+                    f"agent-cli: attempt {attempt}/{total} model={model} timed out after {attempt_timeout_sec}s\n",
+                    nonblocking=True,
+                )
+                _reap_process_group(child, wake_r, force_term=True)
+                reaped = True
+                return TIMEOUT_RC
+
+            if now >= next_hb:
+                elapsed = int(now - started)
+                _write_stderr(
+                    f"agent-cli: still running: attempt {attempt}/{total} model={model} elapsed={elapsed}s\n",
+                    nonblocking=True,
+                )
+                next_hb = now + heartbeat_sec
+
+            wait_slice = min(1.0, max(0.01, next_hb - now))
+            if timeout_at is not None:
+                wait_slice = min(wait_slice, max(0.01, timeout_at - now))
+            try:
+                ready, _, _ = select.select([wake_r], [], [], wait_slice)
+            except InterruptedError:
+                ready = []
+            if ready:
+                _drain_pipe(wake_r)
+    finally:
+        if not reaped:
+            _reap_process_group(child, wake_r, force_term=True)
+
+
+def _run_chain(fleet_root, access_mode, chain, prompt):
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+
+    cancel_sig = [None]
+
+    def on_cancel(signum, _frame):
+        if cancel_sig[0] is None:
+            cancel_sig[0] = signum
+
+    signal.signal(signal.SIGINT, on_cancel)
+    signal.signal(signal.SIGTERM, on_cancel)
+    signal.signal(signal.SIGHUP, on_cancel)
+    signal.signal(signal.SIGCHLD, lambda _s, _f: None)
+
+    tmpdir = None
+    in_f = None
+    out_f = None
+    try:
+        try:
+            tmpdir = tempfile.mkdtemp(prefix="agent-cli.")
+            os.chmod(tmpdir, 0o700)
+        except OSError as exc:
+            _write_stderr(f"agent-cli: cannot create attempt directory ({exc})\n", nonblocking=True)
+            return 2
+
+        if any(b == "codex" for b, _ in chain):
+            try:
+                in_f = tempfile.TemporaryFile(dir=tmpdir)
+                in_f.write((prompt + "\n").encode("utf-8"))
+                in_f.flush()
+            except OSError as exc:
+                _write_stderr(f"agent-cli: cannot write prompt stdin descriptor ({exc})\n", nonblocking=True)
+                return 2
+
+        try:
+            heartbeat_sec = _parse_strict_float_env(
+                "FLEET_CLI_HEARTBEAT_SEC", DEFAULT_HEARTBEAT_SEC, 0.05, 3600.0
+            )
+            attempt_timeout_sec = _parse_strict_float_env(
+                "FLEET_CLI_ATTEMPT_TIMEOUT_SEC", 0.0, 0.05, 86400.0
+            )
+        except ValueError as exc:
+            _write_stderr(f"agent-cli: invalid timeout setting: {exc}\n", nonblocking=True)
+            return 2
+        total = len(chain)
+        cwd = os.getcwd()
+        prev_post_snap = None
+
+        for attempt, (backend, model) in enumerate(chain, start=1):
+            if cancel_sig[0] is not None:
+                return 128 + cancel_sig[0]
+
+            # Snapshot BEFORE resolving/verifying pin so pin verification sits
+            # immediately before Popen (minimizes F14 TOCTOU window).
+            before_snap = _snapshot_workspace(cwd) if (access_mode != "readonly" and total > 1) else None
+            if prev_post_snap is not None and before_snap is not None:
+                delayed = _snapshot_changes(prev_post_snap, before_snap)
+                if before_snap[0] != "git" or delayed:
+                    detail = ",".join(delayed) if delayed else "repo-state"
+                    _write_stderr(
+                        f"agent-cli: aborting fallback before {model}: "
+                        f"workspace changed after previous attempt ({detail})\n",
+                        nonblocking=True,
+                    )
+                    return 1
+
+            # Re-resolve and re-verify binary SHA-256 before every attempt (F14).
+            cli_bin, rrc = resolve_cli_bin(fleet_root, backend)
+            if rrc == 127:
+                _write_stderr(f"agent-cli: {backend} not found\n", nonblocking=True)
+                return 127
+            if rrc != 0 or not cli_bin:
+                return 2
+            if not verify_pin(fleet_root, backend, cli_bin):
+                return 2
+
+            cmd = build_backend_cmd(backend, cli_bin, model, access_mode, prompt)
+            if cmd is None:
+                _write_stderr(f"agent-cli: unknown backend {backend}\n", nonblocking=True)
+                return 2
+
+            try:
+                out_f = tempfile.TemporaryFile(dir=tmpdir)
+            except OSError as exc:
+                _write_stderr(f"agent-cli: cannot create attempt output descriptor ({exc})\n", nonblocking=True)
+                return 2
+
+            rc = _supervise_attempt(
+                cmd,
+                out_f,
+                attempt,
+                total,
+                model,
+                in_f if backend == "codex" else None,
+                heartbeat_sec,
+                attempt_timeout_sec,
+                wake_r,
+                lambda: cancel_sig[0],
+            )
+            if rc is None or cancel_sig[0] is not None:
+                sig = cancel_sig[0] if cancel_sig[0] is not None else signal.SIGTERM
+                return 128 + sig
+
+            if rc == SPAWN_ERROR_SENTINEL:
+                return 2
+
+            if rc == 0:
+                return 0 if _copy_fd_to_stdout(out_f) else 1
+
+            if rc >= 128:
+                ok = _copy_fd_to_stdout(out_f)
+                return rc if ok else 1
+
+            if attempt < total:
+                if rc in PERMANENT_EXIT_CODES:
+                    ok = _copy_fd_to_stdout(out_f)
+                    _write_stderr(
+                        f"agent-cli: aborting fallback after {model} (permanent exit {rc})\n",
+                        nonblocking=True,
+                    )
+                    return rc if ok else 1
+
+                if access_mode != "readonly":
+                    if before_snap is None or before_snap[0] != "git":
+                        reason = before_snap[1] if before_snap else "snapshot-missing"
+                        _write_stderr(
+                            f"agent-cli: aborting fallback after {model} (exit {rc}): "
+                            f"non-git workspace cannot verify clean state ({reason})\n",
+                            nonblocking=True,
+                        )
+                        _copy_fd_to_stdout(out_f)
+                        return rc
+                    after_snap = _snapshot_workspace(cwd)
+                    changes = _snapshot_changes(before_snap, after_snap)
+                    if after_snap[0] != "git" or changes:
+                        detail = ",".join(changes) if changes else str(after_snap[1])
+                        _write_stderr(
+                            f"agent-cli: aborting fallback after {model} (exit {rc}): "
+                            f"workspace was modified during attempt ({detail})\n",
+                            nonblocking=True,
+                        )
+                        _copy_fd_to_stdout(out_f)
+                        return rc
+                    prev_post_snap = after_snap
+
+                tail = _tail_summary_fd(out_f)
+                out_f.close()
+                out_f = None
+                _write_stderr(
+                    f"agent-cli: {model} exited {rc} (tail: {tail}); trying {chain[attempt][1]}\n",
+                    nonblocking=True,
+                )
+                continue
+
+            ok = _copy_fd_to_stdout(out_f)
+            _write_stderr(f"agent-cli: all models failed; last exit {rc}\n", nonblocking=True)
+            return rc if ok else 1
+
+        return 2
+    finally:
+        if out_f is not None:
+            try:
+                out_f.close()
+            except OSError:
+                pass
+        if in_f is not None:
+            try:
+                in_f.close()
+            except OSError:
+                pass
+        signal.set_wakeup_fd(-1)
+        for fd in (wake_r, wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmpdir is not None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if len(args) >= 1 and args[0] in ("--resolve", "--hash-pin"):
+        mode = args[0]
+        if len(args) != 3:
+            _write_stderr(f"usage: cli_dispatch.py {mode} <fleet_root> <backend>\n")
+            return 2
+        fleet_root, backend = os.path.realpath(args[1]), args[2]
+        bin_path, rrc = resolve_cli_bin(fleet_root, backend)
+        if rrc != 0 or not bin_path:
+            return rrc
+        if mode == "--resolve":
+            sys.stdout.write(bin_path + "\n")
+            sys.stdout.flush()
+            return 0
+        hashed = _open_and_hash_trusted(fleet_root, backend, bin_path)
+        if hashed is None:
+            return 2
+        _, digest = hashed
+        sys.stdout.write(f"{backend} {digest}\n")
+        sys.stdout.flush()
+        return 0
+
+    if len(args) < 1:
+        _write_stderr("usage: agent-cli.sh <role> <prompt words...>\n")
+        return 2
+
+    fleet_root = os.path.realpath(args[0])
+    canonical_root = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    )
+    if not os.path.samefile(fleet_root, canonical_root):
+        _write_stderr("agent-cli: fleet root does not match dispatcher location\n")
+        return 2
+
+    try:
+        _contract, routes = load_fleet_policy(fleet_root)
+    except PolicyError as exc:
+        _write_stderr(f"agent-cli: policy error ({exc.rule}): {exc.message}\n")
+        return 2
+
+    role = args[1] if len(args) >= 2 else ""
+    if role in ("", "-h", "--help"):
+        _write_stderr(
+            "usage: agent-cli.sh <role> <prompt words...>\n"
+            f"roles: {' '.join(routes.keys())}\n"
+        )
+        return 2
+
+    prompt_args = args[2:]
+    for arg in prompt_args:
+        if arg.startswith("-"):
+            _write_stderr("agent-cli: option-looking argument refused\n")
+            return 2
+
+    if prompt_args:
+        prompt = " ".join(prompt_args)
+    else:
+        if sys.stdin.isatty():
+            _write_stderr("agent-cli: no prompt given (arguments or stdin)\n")
+            return 2
+        prompt, err = read_bounded_stdin()
+        if err == "too-long":
+            _write_stderr(f"agent-cli: prompt exceeds {MAX_PROMPT_BYTES} bytes\n")
+            return 2
+        if err == "empty":
+            _write_stderr("agent-cli: empty prompt\n")
+            return 2
+        if err is not None or prompt is None:
+            _write_stderr("agent-cli: failed to read prompt from stdin\n")
+            return 2
+
+    if not validate_prompt(prompt):
+        return 2
+
+    if role not in routes:
+        _write_stderr("agent-cli: role has no external CLI mapping\n")
+        return 2
+
+    access_mode, chain = routes[role]
+    return _run_chain(fleet_root, access_mode, chain, prompt)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

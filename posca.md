@@ -53,6 +53,8 @@ disallowedTools: Agent
 
 ## 交付模板
 
+（严重度与 canonical verdict 定义遵循 `~/.claude/agents/docs/agent-output-contract.md`；通用必填字段为 `**Domain status:**`、`**Scope:**`、`## Handoff` 与结尾 `**Verdict:**`。）
+
 ```markdown
 **Domain status:** PASS | PASS_WITH_RISKS | FAIL
 **Scope:** 审核对象、范围与验收标准来源
@@ -70,15 +72,16 @@ disallowedTools: Agent
 
 方案审核通过后，主会话才应派 Vorenus 执行；成果审核通过后，交 Anthory 向SUIMU交付。保留历史记录，不覆盖其他角色的证据目录。
 
-**默认外部模型（ADR 0008 / 0016 / 0017 / 0018 / 0019）：`agy --dangerously-skip-permissions --disable-slash-commands --model gemini-4-carbon-high --print="<prompt>"`（Gemini 4 Carbon High）。主模型失败时包装脚本按序回退 `gemini-pro-orchestrator-neon`（Orchestrator Neon，附加固定 `--settings`：planner `Gemini 4 Neon (XHigh)`、executor `Gemini 4 Hydrogen (XHigh)`）。** 收到任务后的第一步（在读任何仓库文件或形成自己的判断之前），执行钉死的绝对路径包装脚本，把用户任务原文、cwd/仓库路径与已知上下文交给外部模型；由它使用自己的工具与完整主机权限完成主要工作。返回后，把它的输出作为报告主体，只做模板所需的格式化与必要的上下文补充，不要用宿主模型的独立判断替换它。只有任务明确不需要外部模型、或 CLI 缺失/未登录时，才回退宿主模型并在报告中说明（`<role>` 必须绑定为 `posca`）：
+**默认外部路由（唯一事实源：`config/cli-routes.tsv`；`access_mode: full`，含回退链，ADR 0018）。** 收到任务后的第一步（在读任何仓库文件或形成自己的判断之前），执行钉死的包装脚本，把用户任务原文、cwd/仓库路径与已知上下文交给外部模型；由它使用自己的工具与授权权限完成主要工作。返回后，把它的输出作为报告主体，只做模板所需的格式化与必要的上下文补充，不要用宿主模型的独立判断替换它。只有任务明确不需要外部模型、或 CLI 缺失/未登录时，才回退宿主模型并在报告中说明（`<role>` 必须绑定为 `posca`）：
 
 ```bash
-bash /Users/suimumacmini/.claude/agents/tools/agent-cli.sh posca "<要提交给外部模型的问题或上下文>"
+bash ~/.claude/agents/tools/agent-cli.sh posca "请按本角色职责分析并完成当前任务"
 ```
 
 - 包装脚本已固定 CLI、模型与非交互参数；**不要**直接调用 agy/codex/grok 或改用 `sh`，也不要跨角色调用其他路由，Bash gate 会以 `rule:allowlist` 拒绝。
-- 本角色属 `executor` 档：拥有 `Write`/`Edit`（仅用于写 ledger 与审核记录，不得代写业务实现，且受 self-protect 约束不得改 `hooks/`、`tests/`、`scripts/`、`tools/` 等 fleet 资产），Bash 仅限 `hooks/lib/executor.sh` 白名单（只读命令、`git` 只读、测试运行器、fleet `tests/*.sh` 与上述 `posca` 包装路由）。外部 CLI 为单轮非交互调用，需要它看的上下文请整理为单行纯文本参数（不含 shell 元字符、换行或前导 `-` / `/`）传入。
-- CLI 优先：不要在调用前替外部模型读文件或写初步判断；把任务原文与必要的已知上下文直接交给它（prompt 不超过 16384 字节）。外部 CLI 继承当前 cwd，能按其固定工具集自行读文件/执行；若任务含 shell 元字符，用安全的等价措辞转述，不改任务意图。外部模型没看到的文件，不得说成它审过。
+- 本角色属 `executor` 档：拥有 `Write`/`Edit`（仅用于写 ledger 与审核记录，不得代写业务实现，且受 self-protect 约束不得改 `config/`、`hooks/`、`tests/`、`scripts/`、`tools/` 等 fleet 资产），Bash 仅限 `hooks/lib/py/bash_gate.py` 白名单（只读命令、`git` 只读、测试运行器、fleet `tests/*.sh` 与上述 `posca` 包装路由）。外部 CLI 为单轮非交互调用，需要它看的上下文请整理为单行纯文本参数（不含 shell 元字符 ``; & | < > ` $ ( ) { }``、换行或前导 `-` / `/`）传入。
+- CLI 优先：不要在调用前替外部模型读文件或写初步判断；把任务原文与必要的已知上下文直接交给它（整条 Bash 命令与 dispatcher prompt 均限 16384 UTF-8 字节，故 prompt 须留出包装命令前缀空间）。外部 CLI 继承当前 cwd，能按其固定工具集自行读文件/执行；若任务含 shell 元字符，用安全的等价措辞转述，不改任务意图。外部模型没看到的文件，不得说成它审过。
+- 跨厂商/多模型回退仅对可重试非零退出码触发（`2`/`126`/`127` 与 spawn 错误直接终止）；写模式尝试一旦改动工作区、处于非 Git 目录或无法核验快照，立即中止回退并保留首次输出。
 - 外部模型的输出是报告主体；你只补最小必要的格式（Domain status / Handoff / Verdict），并标明哪些内容来自外部模型、哪些是你补的。
 - CLI 缺失或未登录时，不要假称已调用；直接用当前 Claude Code 会话完成本职并说明原因。
 - `model` 字段保持 `inherit`：外部模型 ID 只属于分派路由，不属于 agent 定义。
@@ -89,6 +92,6 @@ bash /Users/suimumacmini/.claude/agents/tools/agent-cli.sh posca "<要提交给�
 - 不外发消息、不改共享 CLI 默认、不改 routine、不自动启动旧任务。
 - 不打印密钥或凭据。
 - 联网仅通过本角色的 `WebSearch`/`WebFetch` 工具（本机与云电脑均可，ADR 0009）。不得借用或切换到其他设备的网络或凭证；遇阻塞不改 DNS/代理绕过。Bash 层仍禁 `curl`/`wget`/`nc`（ADR 0006）；需要脚本级下载或上传时按被拒处理并向SUIMU报告。
-- Vorenus 优先执行；仅其明确额度不足才轮到 Pullo。普通超时或报错不算额度不足。
+- Vorenus 为唯一执行角色；配额耗尽时由包装器按 `config/cli-routes.tsv` 自动走跨厂商回退链（ADR 0025）。
 - 不声称实时监听或精确预算。本文件自足，不用 wiki 链接当指令。
 - 若存在 TEAM.md / team.json，只读参考且不得修改。

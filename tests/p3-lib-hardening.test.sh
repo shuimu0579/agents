@@ -1,137 +1,338 @@
 #!/usr/bin/env bash
 #
-# p3-lib-hardening.test.sh — regression probes for the P3 hooks/lib hardening findings
-# (#20, #23, #24, #25 of the 2026-09-09 audit).
-#
-# The audit marks all four fixed; every probe must pass. A probe covers only the
-# scenario it builds (e.g. #20 uses an unbound token; #25 a pre-placed symlink, not
-# the check-then-open race), so a pass does not prove a finding is fully closed.
-# The comment above each probe describes the defect as audited.
+# p3-lib-hardening.test.sh — regression probes against live Python gates
+# (retired dead core.sh / security.sh / executor.sh / exec_*_path.py removed in remediation).
 #
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-LIB="$REPO_ROOT/hooks/lib"
+SCRIPT_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || exit 2
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)" || exit 2
+BASH_HOOK="$REPO_ROOT/hooks/restrict-bash-by-agent.sh"
+WRITE_HOOK="$REPO_ROOT/hooks/restrict-mutator-write.sh"
 
 command -v jq >/dev/null 2>&1 || { echo "FATAL: jq required" >&2; exit 2; }
 
-TMPD="$(mktemp -d)"
-trap 'chmod -R u+rwx "$TMPD" 2>/dev/null; rm -rf "$TMPD"' EXIT
+TMPD="$(mktemp -d)" || { echo "FATAL: mktemp -d failed" >&2; exit 2; }
+[[ -n "$TMPD" && -d "$TMPD" ]] || { echo "FATAL: invalid TMPD" >&2; exit 2; }
+trap 'chmod -R u+rwx "$TMPD" 2>/dev/null; rm -rf -- "$TMPD"' EXIT
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "PASS  $1"; }
 bad() { FAIL=$((FAIL+1)); echo "FAIL  $1"; }
 
-echo "==> P3 hooks/lib hardening probes (RED until fixed)"
+echo "==> P3 live gate hardening probes"
 
-# --- #20: consuming an approval must require the token actually be removed --------
-# sec_consume_approval ends with `rm -f ... || true; return 0`, so a token that could
-# not be unlinked is still reported as consumed — leaving it available for replay.
-APPR="$TMPD/approvals"; mkdir -p "$APPR"
-: > "$APPR/snapshots"; chmod 600 "$APPR/snapshots"
-
-RMSTUB="$TMPD/rmstub"; mkdir -p "$RMSTUB"
-for b in bash sh sed grep awk tr cat env head cut uname dirname basename date stat mv ln mktemp jq python3; do
-  src="$(command -v "$b" 2>/dev/null)" && ln -sf "$src" "$RMSTUB/$b"
+# --- Retired dead legacy libraries must remain absent ---
+legacy_left=()
+for rel in hooks/lib/core.sh hooks/lib/security.sh hooks/lib/executor.sh \
+           hooks/lib/py/exec_cli_path.py hooks/lib/py/exec_script_path.py; do
+  [[ -e "$REPO_ROOT/$rel" ]] && legacy_left+=("$rel")
 done
-# `rm` that always fails, so removal cannot succeed.
-printf '#!/bin/sh\nexit 1\n' > "$RMSTUB/rm"; chmod +x "$RMSTUB/rm"
-
-rc20=0
-PATH="$RMSTUB:$PATH" bash -c '
-  set -uo pipefail
-  source "'"$LIB"'/fs.sh"; source "'"$LIB"'/security.sh"
-  sec_consume_approval "'"$APPR"'" snapshots 300
-' >/dev/null 2>&1 || rc20=$?
-leftover=$(ls -A "$APPR" 2>/dev/null | grep -c . || true)
-if [ "$rc20" -ne 0 ]; then
-  ok "#20 approval consume fails when the token cannot be removed"
+if [[ "${#legacy_left[@]}" -eq 0 ]]; then
+  ok "retired legacy libraries are removed (zero parallel auth shims)"
 else
-  bad "#20 approval reported consumed while removal failed (rc=$rc20, leftover entries=$leftover)"
-fi
-rm -rf "$APPR"; mkdir -p "$APPR"
-
-# --- #25: the audit log must not be written through a pre-planted symlink ---------
-# HOOK_AUDIT_LOG defaults to a predictable ${TMPDIR:-/tmp} path with no symlink,
-# ownership or link-count validation, so an attacker who wins the race can redirect
-# every audit append into a file of their choosing.
-CANARY="$TMPD/canary.txt"
-printf 'ORIGINAL\n' > "$CANARY"
-LOGLINK="$TMPD/audit-as-symlink.log"
-ln -s "$CANARY" "$LOGLINK"
-
-bash -c '
-  set -uo pipefail
-  source "'"$LIB"'/core.sh"
-  hook_audit_log "'"$LOGLINK"'" "e2e-runner" "probe" "allow"
-' >/dev/null 2>&1 || true
-
-if grep -q 'rule=probe' "$CANARY" 2>/dev/null; then
-  bad "#25 audit append followed a symlink and wrote into the canary"
-else
-  ok "#25 audit append refuses to follow a symlink"
+  bad "legacy libraries still present: ${legacy_left[*]}"
 fi
 
-# --- #24: reading the delivered file must not block on a FIFO ---------------------
-# xixi_copy_and_cleanup opens the path before checking the file type and without
-# O_NONBLOCK, so a FIFO substituted after Write stalls the PostToolUse hook.
-FIFO="$TMPD/xixi-prompt-a1b2c3d4"
-mkfifo "$FIFO" 2>/dev/null || true
-COPY_STUB="$TMPD/copy-stub.sh"
-printf '#!/bin/sh\ncat > /dev/null\nexit 0\n' > "$COPY_STUB"; chmod +x "$COPY_STUB"
+# --- #25: live Bash & Write hooks refuse symlinks at gate.log and .salt (incl. valid 32-hex salt) ---
+CANARY_LOG="$TMPD/canary-log.txt"
+CANARY_SALT="$TMPD/canary-salt.txt"
+VALID_SALT_HEX="0123456789abcdef0123456789abcdef"
+printf 'ORIGINAL-LOG\n' > "$CANARY_LOG" && chmod 600 "$CANARY_LOG" || exit 2
+printf '%s\n' "$VALID_SALT_HEX" > "$CANARY_SALT" && chmod 600 "$CANARY_SALT" || exit 2
+CFG_SYM_LOG="$TMPD/cfg-sym-log"
+CFG_SYM_SALT="$TMPD/cfg-sym-salt"
+mkdir -p "$CFG_SYM_LOG/hooks/audit" "$CFG_SYM_SALT/hooks/audit" && chmod 700 "$CFG_SYM_LOG/hooks/audit" "$CFG_SYM_SALT/hooks/audit" || exit 2
+ln -s "$CANARY_LOG" "$CFG_SYM_LOG/hooks/audit/gate.log" || exit 2
+ln -s "$CANARY_SALT" "$CFG_SYM_SALT/hooks/audit/.salt" || exit 2
 
-(
-  bash -c '
-    set -uo pipefail
-    source "'"$LIB"'/fs.sh"; source "'"$LIB"'/xixi.sh"
-    xixi_copy_and_cleanup "'"$FIFO"'" "'"$COPY_STUB"'" 100000
-  ' >/dev/null 2>&1
-) & probe_pid=$!
-waited=0
-while kill -0 "$probe_pid" 2>/dev/null && [ "$waited" -lt 5 ]; do
-  sleep 1; waited=$((waited + 1))
-done
-if kill -0 "$probe_pid" 2>/dev/null; then
-  kill -9 "$probe_pid" 2>/dev/null
-  wait "$probe_pid" 2>/dev/null
-  bad "#24 copy path blocked on a FIFO for >5s (PostToolUse would hang)"
+b_sym_rc=0; w_sym_rc=0; s_sym_rc=0
+printf '%s' '{"session_id":"s1","agent_type":"vorenus","tool_input":{"command":"git status"}}' | \
+  env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$CFG_SYM_LOG" bash "$BASH_HOOK" >/dev/null 2>&1 || b_sym_rc=$?
+printf '%s' "$(jq -nc --arg p "$TMPD/safe.txt" '{session_id:"s1",agent_type:"vorenus",tool_input:{file_path:$p}}')" | \
+  env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$CFG_SYM_LOG" bash "$WRITE_HOOK" >/dev/null 2>&1 || w_sym_rc=$?
+printf '%s' '{"session_id":"s1","agent_type":"vorenus","tool_input":{"command":"git status"}}' | \
+  env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$CFG_SYM_SALT" bash "$BASH_HOOK" >/dev/null 2>&1 || s_sym_rc=$?
+
+CFG_REG="$TMPD/cfg-reg"
+mkdir -p "$CFG_REG/hooks/audit" && chmod 700 "$CFG_REG/hooks/audit" || exit 2
+ctrl_rc=0
+printf '%s' '{"session_id":"s1","agent_type":"vorenus","tool_input":{"command":"git status"}}' | \
+  env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$CFG_REG" bash "$BASH_HOOK" >/dev/null 2>&1 || ctrl_rc=$?
+
+if [[ "$b_sym_rc" -eq 0 && "$w_sym_rc" -eq 0 && "$s_sym_rc" -eq 0 && "$ctrl_rc" -eq 0 ]] \
+   && python3 -I -B - "$CANARY_LOG" "$CANARY_SALT" "$VALID_SALT_HEX" "$CFG_SYM_SALT/hooks/audit/gate.log" "$CFG_REG/hooks/audit/gate.log" <<'PY'
+import hashlib, hmac, pathlib, sys
+log_p, salt_p, valid_hex, sym_salt_log, reg_log = sys.argv[1:6]
+assert pathlib.Path(log_p).read_bytes() == b"ORIGINAL-LOG\n", "log canary mutated"
+assert pathlib.Path(salt_p).read_bytes() == (valid_hex + "\n").encode("ascii"), "salt canary mutated"
+reg = pathlib.Path(reg_log).read_bytes()
+assert reg, "regular control log empty"
+bad_sid = hmac.new(bytes.fromhex(valid_hex), b"s1", hashlib.sha256).hexdigest()[:12]
+sym_text = pathlib.Path(sym_salt_log).read_text(encoding="utf-8")
+assert f"session_id={bad_sid}" not in sym_text, "symlinked valid salt was followed and used"
+assert "session_id=<redacted>" in sym_text, "expected <redacted> when .salt is a symlink"
+PY
+then
+  ok "#25 live Bash/Write hooks refuse gate.log & valid-hex .salt symlinks (exact byte match + regular control)"
 else
-  wait "$probe_pid" 2>/dev/null
-  ok "#24 copy path refuses a FIFO without blocking"
+  bad "#25 symlink audit probe failed (b=$b_sym_rc w=$w_sym_rc s=$s_sym_rc ctrl=$ctrl_rc)"
 fi
-rm -f "$FIFO"
 
-# --- #23: no safe backend must mean refuse, not a weaker fallback -----------------
-# With python3 unavailable the shell fallback reopens the path after separate
-# symlink/nlink/size checks, losing the single-descriptor guarantee the Python branch
-# provides. The contract says an unavailable safe backend returns the manual-copy
-# fallback status instead of copying anyway.
-NOPY="$TMPD/nopy"; mkdir -p "$NOPY"
-for b in bash sh sed grep awk tr cat env head cut uname dirname basename date stat rm mv ln mktemp jq wc dd tail od printf test; do
-  src="$(command -v "$b" 2>/dev/null)" && ln -sf "$src" "$NOPY/$b"
-done
-[ -e "$NOPY/python3" ] && { echo "FATAL: python3 leaked into the no-python stub" >&2; exit 2; }
+# --- Live bash_gate.py tokenizer and global deny probes (replaces dead security.sh) ---
+check_live_bash() {
+  local desc="$1" cmd="$2" want_rc="$3" want_rule="$4" payload out rc=0
+  payload=$(jq -nc --arg c "$cmd" '{agent_type:"vorenus", tool_input:{command:$c}}')
+  out="$(cd "$TMPD" && printf '%s' "$payload" | env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" \
+    CLAUDE_CONFIG_DIR="$CFG_REG" bash "$BASH_HOOK" 2>&1)" || rc=$?
+  if [[ "$rc" -eq "$want_rc" ]] && { [[ -z "$want_rule" ]] || [[ "$out" == *"rule:$want_rule"* ]]; }; then
+    ok "$desc"
+  else
+    bad "$desc (rc=$rc want=$want_rc rule='$want_rule') :: $(printf '%s' "$out" | tr '\n' ' | ')"
+  fi
+}
+check_live_bash "live bash_gate allows git status"                  "git status"                 0 ""
+check_live_bash "live bash_gate denies shell chaining (;)"         "echo a; echo b"             2 "no-shell-meta"
+check_live_bash "live bash_gate denies unterminated quote"         'echo "unterminated'         2 "no-shell-meta"
+check_live_bash "live bash_gate denies destructive rm"             "rm -rf /tmp/x"              2 "deny-destructive"
+check_live_bash "live bash_gate denies curl escape"                "curl https://example.com"   2 "deny-escape"
+check_live_bash "live bash_gate denies bash -c escape"             'bash -c "echo hi"'          2 "deny-escape"
+check_live_bash "live bash_gate denies npm install"                "npm install lodash"         2 "deny-install"
+check_live_bash "live bash_gate allows npm test"                   "npm test"                   0 ""
 
-TARGET="$TMPD/xixi-prompt-b2c3d4e5"
-printf 'refined prompt\n' > "$TARGET"
-MARKER="$TMPD/copied-marker"
-COPY_MARK="$TMPD/copy-mark.sh"
-# Shell redirection only — the probe strips PATH down to the shell fallback's own
-# dependencies, so the marker must not need an external command such as touch.
-printf '#!/bin/sh\ncat > "%s"\nexit 0\n' "$MARKER" > "$COPY_MARK"; chmod +x "$COPY_MARK"
+# --- F04: shell-aware scan of ALL python3 invocations under hooks/, tools/, scripts/ ---
+f04_out=""
+f04_rc=0
+f04_script="$(mktemp "$TMPD/f04-scan.XXXXXX")" || exit 2
+cat > "$f04_script" <<'PY'
+import os, re, sys
 
-rc23=0
-env -i PATH="$NOPY" HOME="$TMPD" bash -c '
-  set -uo pipefail
-  source "'"$LIB"'/fs.sh"; source "'"$LIB"'/xixi.sh"
-  xixi_copy_and_cleanup "'"$TARGET"'" "'"$COPY_MARK"'" 100000
-' >/dev/null 2>&1 || rc23=$?
+repo = sys.argv[1]
+heredoc_re = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+SKIP_PREFIXES = {"exec", "env", "then", "do", "else", "elif", "if", "while", "until", "!", "time", "command"}
 
-if [ -f "$MARKER" ]; then
-  bad "#23 copied via the degraded shell fallback with no safe backend (rc=$rc23)"
+
+def _split_commands(line):
+    """Split a shell line into command token lists, descending into $(...) and backticks."""
+    cmds = []
+    cur_cmd = []
+    cur_tok = []
+    in_tok = False
+    i = 0
+    n = len(line)
+    quote = None
+
+    def flush_tok():
+        nonlocal cur_tok, in_tok
+        if in_tok:
+            cur_cmd.append("".join(cur_tok))
+            cur_tok = []
+            in_tok = False
+
+    def flush_cmd():
+        nonlocal cur_cmd
+        flush_tok()
+        if cur_cmd:
+            cmds.append(cur_cmd)
+            cur_cmd = []
+
+    while i < n:
+        ch = line[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                cur_tok.append(ch)
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                cur_tok.append(line[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and line[i + 1] == "(":
+                depth = 1
+                j = i + 2
+                while j < n and depth > 0:
+                    if line[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if line[j] == "(" and (j > 0 and line[j - 1] == "$"):
+                        depth += 1
+                    elif line[j] == ")":
+                        depth -= 1
+                    j += 1
+                cmds.extend(_split_commands(line[i + 2 : j - 1]))
+                in_tok = True
+                cur_tok.append("__SUB__")
+                i = j
+                continue
+            if ch == "`":
+                j = line.find("`", i + 1)
+                if j != -1:
+                    cmds.extend(_split_commands(line[i + 1 : j]))
+                    in_tok = True
+                    cur_tok.append("__SUB__")
+                    i = j + 1
+                    continue
+            cur_tok.append(ch)
+            i += 1
+            continue
+
+        if ch == "#" and not in_tok and not cur_cmd:
+            break
+        if ch == "#" and not in_tok:
+            break
+        if ch == "\\" and i + 1 < n:
+            in_tok = True
+            cur_tok.append(line[i + 1])
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            in_tok = True
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and line[i + 1] == "(":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if line[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if line[j] == "(" and (j > 0 and line[j - 1] == "$"):
+                    depth += 1
+                elif line[j] == ")":
+                    depth -= 1
+                j += 1
+            cmds.extend(_split_commands(line[i + 2 : j - 1]))
+            in_tok = True
+            cur_tok.append("__SUB__")
+            i = j
+            continue
+        if ch == "`":
+            j = line.find("`", i + 1)
+            if j != -1:
+                cmds.extend(_split_commands(line[i + 1 : j]))
+                in_tok = True
+                cur_tok.append("__SUB__")
+                i = j + 1
+                continue
+        if ch in (";", "|", "&", "(", ")"):
+            flush_cmd()
+            i += 1
+            continue
+        if ch.isspace():
+            flush_tok()
+            i += 1
+            continue
+        in_tok = True
+        cur_tok.append(ch)
+        i += 1
+    flush_cmd()
+    return cmds
+
+
+def _is_python_exec_token(tok):
+    return tok in ("python3", "$PY_BIN", "${PY_BIN}") or (
+        tok.startswith("/") and tok.endswith("/python3")
+    )
+
+
+def find_unisolated(text):
+    hits = []
+    heredoc_end = None
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        if heredoc_end is not None:
+            if raw.strip() == heredoc_end:
+                heredoc_end = None
+            continue
+        stripped = raw.lstrip()
+        if not stripped.startswith("#"):
+            for tokens in _split_commands(raw):
+                idx = 0
+                while idx < len(tokens) and (
+                    tokens[idx] in SKIP_PREFIXES
+                    or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx])
+                ):
+                    if tokens[idx] == "command" and idx + 1 < len(tokens) and tokens[idx + 1] == "-v":
+                        idx = len(tokens)
+                        break
+                    idx += 1
+                if idx >= len(tokens):
+                    continue
+                head = tokens[idx]
+                if head in ("echo", "printf", "for", "[[", "[", "test", "case"):
+                    continue
+                if head == "command" and idx + 1 < len(tokens) and tokens[idx + 1] == "-v":
+                    continue
+                if _is_python_exec_token(head):
+                    nxt = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+                    if nxt != "-I":
+                        hits.append((lineno, raw.strip()))
+            hm = heredoc_re.search(raw)
+            if hm:
+                heredoc_end = hm.group(1)
+    return hits
+
+
+for bad_sample in (
+    "python3 -c 'print(1)'",
+    "/usr/bin/python3 main.py",
+    '"/usr/bin/python3" evil.py',
+    "python3 -I ok.py && python3 evil.py",
+    'echo "$(python3 evil.py)"',
+    'x="$(echo "$(python3 evil.py)")"',
+    'echo python3 && python3 evil.py',
+    'exec "$PY_BIN" evil.py',
+    'if true; then "$PY_BIN" evil.py; fi',
+):
+    if not find_unisolated(bad_sample):
+        print(f"SELFTEST_FAIL: missed unisolated call: {bad_sample}")
+        sys.exit(2)
+for good_sample in (
+    "python3 -I -c 'print(1)'",
+    "/usr/bin/python3 -I -B main.py",
+    '"/usr/bin/python3" -I -B main.py',
+    "command -v python3 >/dev/null",
+    'echo "foo: python3 is required" >&2',
+    'exec "$PY_BIN" -I -B "$DISPATCH_PY"',
+    'if [[ -x "$cand" ]] && "$cand" -I -B -c "import tomllib"; then',
+):
+    if find_unisolated(good_sample):
+        print(f"SELFTEST_FAIL: falsely rejected valid line: {good_sample}")
+        sys.exit(2)
+
+violations = []
+for sub in ("hooks", "tools", "scripts"):
+    base = os.path.join(repo, sub)
+    if not os.path.isdir(base):
+        print(f"MISSING_DIR: {sub}")
+        sys.exit(2)
+    for dirpath, _dirnames, filenames in os.walk(base):
+        for fname in sorted(filenames):
+            if not fname.endswith(".sh"):
+                continue
+            full = os.path.join(dirpath, fname)
+            rel = os.path.relpath(full, repo)
+            with open(full, encoding="utf-8") as fh:
+                for lineno, line in find_unisolated(fh.read()):
+                    violations.append(f"{rel}:{lineno}: {line}")
+
+if violations:
+    for v in violations:
+        print(v)
+    sys.exit(1)
+PY
+f04_out="$(python3 -I -B "$f04_script" "$REPO_ROOT" 2>&1)" || f04_rc=$?
+if [[ "$f04_rc" -eq 0 ]]; then
+  ok "F04 all python3 invocations under hooks/, tools/, scripts/ pass -I (with multi-call & path self-tests)"
 else
-  ok "#23 refuses to copy when the safe backend is unavailable"
+  bad "F04 unisolated python3 call(s) found (rc=$f04_rc): $(printf '%s' "$f04_out" | tr '\n' ' | ')"
 fi
 
 echo

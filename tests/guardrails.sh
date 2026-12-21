@@ -2,24 +2,11 @@
 #
 # guardrails.sh — retroactive contract gate for the ~/.claude/agents fleet.
 #
-# Purpose (finding F5 in grill-report-2026-08-07.md):
-#   Assert the agent-definition contracts that the last "harden" commit (ddc9692)
-#   established, so that ANY future edit is caught if it breaks them. This is the
-#   regression net the corpus never had.
+# Asserts the agent-definition contracts driven by `config/agent-contract.tsv`
+# and cross-checked against `config/cli-routes.tsv` via `hooks/lib/py/policy.py`
+# (C09 / F06 / F33 / F34).
 #
-# What it checks (driven by the CONTRACT table below — add a row when you add an agent):
-#   1. Frontmatter valid (name/description required; optional tools/model valid when present; name == filename).
-#   2. Review-only tool contract (flag `review_only`: no Write/Edit/Bash).
-#   2b. Review-with-CLI contract (flag `review_cli`: Bash only for the pinned
-#       external-CLI wrapper; no Write/Edit — ADR 0008).
-#   3. Mutator contract (flag `mutator`: carries Write or Edit).
-#   3b. Executor contract (flag `executor`: carries Write/Edit and Bash — ADR 0006).
-#   3c. Orchestrator contract (flag `orchestrator`: carries Write/Edit and Bash — ADR 0007).
-#   4. Verdict token present (each agent's orchestrator-facing output token still exists).
-#   5. Line budget (<400 ok, 400-800 warn, >800 fail — per rules/coding-style.md).
-#   6. NF1: archive/ must contain no *.md (Claude Code scans recursively — a .md there is a live agent).
-#
-# Dependencies: bash, grep, awk, wc, sed. Deliberately NO jq/yq (see F26).
+# Dependencies: bash (3.2+), grep, awk, wc, sed, find, python3. Deliberately NO jq/yq.
 #
 # Usage:
 #   tests/guardrails.sh            # check everything, exit non-zero on any FAIL
@@ -29,15 +16,9 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AGENTS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-AGENT_CONTRACT_FILE="$SCRIPT_DIR/fixtures/agent-contract.tsv"
-OUTPUT_CONTRACT_FIXTURE="$SCRIPT_DIR/fixtures/output-contract.md"
+AGENT_CONTRACT_FILE="$AGENTS_DIR/config/agent-contract.tsv"
 REPO_OUTPUT_CONTRACT="$AGENTS_DIR/docs/agent-output-contract.md"
-# The installed copy, checked only when it is genuinely a DIFFERENT file. In the
-# documented canonical layout this repo IS ~/.claude/agents, so the default path
-# resolves to the checked-out contract itself: comparing them was a self-comparison
-# that could never fail, while a separate clone alongside an older install turned it
-# into a failure about a file outside the tree. The repo-vs-fixture check above is the
-# one that carries the coverage.
+POLICY_PY="$AGENTS_DIR/hooks/lib/py/policy.py"
 LIVE_OUTPUT_CONTRACT="${OUTPUT_CONTRACT:-$HOME/.claude/agents/docs/agent-output-contract.md}"
 STRICT=0
 for arg in "$@"; do [[ "$arg" == "--strict" ]] && STRICT=1; done
@@ -65,7 +46,6 @@ frontmatter_block() {
 
 # Validate the fleet header format without adding a YAML dependency. Top-level
 # keys are plain identifiers; only description supports indented scalar content.
-# Reject unsupported syntax rather than let a YAML loader reinterpret authority.
 frontmatter_valid() {
   awk '
     /^[[:space:]]*(#|$)/ { next }
@@ -85,6 +65,31 @@ frontmatter_valid() {
   '
 }
 
+# description_has_content <validated-block> -> 0 iff description has non-empty scalar or block content.
+description_has_content() {
+  awk '
+    BEGIN { in_desc = 0; found = 0; has_content = 0 }
+    /^description:[[:space:]]*/ {
+      found = 1
+      val = $0
+      sub(/^description:[[:space:]]*/, "", val)
+      sub(/[[:space:]]*$/, "", val)
+      if (val != "" && val != ">" && val != "|" && val != ">-" && val != "|-" && val != ">+" && val != "|+") {
+        has_content = 1
+        exit 0
+      }
+      in_desc = 1
+      next
+    }
+    in_desc {
+      if ($0 ~ /^[[:space:]]*$/) next
+      if ($0 ~ /^[[:space:]]+/) { has_content = 1; exit 0 }
+      in_desc = 0
+    }
+    END { exit (found && has_content) ? 0 : 1 }
+  ' <<< "$1"
+}
+
 # get_field <validated-block> <field> -> scalar value; never reads the body.
 get_field() {
   awk -v key="$2" 'index($0, key ":") == 1 {
@@ -92,64 +97,144 @@ get_field() {
   }' <<< "$1"
 }
 
-# has_tool <tools_str> <tool> -> 0 if tool present
+# normalize_tools <raw> -> sorted comma-separated valid tokens, or fail (no embedded spaces).
+normalize_tools() {
+  local raw="$1" stripped=""
+  stripped="$(printf '%s' "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" || return 1
+  if [[ "$stripped" == \[*\] ]]; then
+    stripped="${stripped#[}"
+    stripped="${stripped%]}"
+  fi
+  [[ -n "$stripped" ]] || return 1
+  local tok tokens=()
+  IFS=',' read -ra tokens <<< "$stripped"
+  [[ "${#tokens[@]}" -gt 0 ]] || return 1
+  local cleaned=()
+  for tok in "${tokens[@]+"${tokens[@]}"}"; do
+    tok="$(printf '%s' "$tok" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" || return 1
+    if [[ "$tok" == \"*\" && "$tok" == *\" ]]; then
+      tok="${tok#\"}"; tok="${tok%\"}"
+    elif [[ "$tok" == \'*\' && "$tok" == *\' ]]; then
+      tok="${tok#\'}"; tok="${tok%\'}"
+    fi
+    [[ "$tok" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || return 1
+    cleaned+=("$tok")
+  done
+  [[ "${#cleaned[@]}" -gt 0 ]] || return 1
+  local out
+  out="$(printf '%s\n' "${cleaned[@]+"${cleaned[@]}"}" | sort | paste -sd, -)" || return 1
+  [[ -n "$out" ]] || return 1
+  printf '%s' "$out"
+}
+
+tools_field_valid() {
+  normalize_tools "$1" >/dev/null
+}
+
 has_tool() {
   local norm
-  norm=",$(printf '%s' "$1" | tr -d ' '),"
+  norm="$(normalize_tools "$1")" || return 1
+  norm=",$norm,"
   [[ "$norm" == *",$2,"* ]]
 }
 
-# tools_equal <actual> <expected> -> 0 if same set (order-insensitive)
 tools_equal() {
   local a e
-  a="$(printf '%s' "$1" | tr -d '[]"' | tr -d "' " | tr ',' '\n' | sort | paste -sd, -)"
-  e="$(printf '%s' "$2" | tr -d '[]"' | tr -d "' " | tr ',' '\n' | sort | paste -sd, -)"
-  [[ "$a" == "$e" ]]
+  a="$(normalize_tools "$1")" || return 1
+  e="$(normalize_tools "$2")" || return 1
+  [[ -n "$a" && -n "$e" && "$a" == "$e" ]]
 }
 
-# tools_field_valid <tools_str> -> 0 for documented comma strings or JSON arrays of tool names
-tools_field_valid() {
-  local value token
-  value="$(printf '%s' "$1" | tr -d '[]"' | tr -d "' ")"
-  [[ -n "$value" ]] || return 1
-  IFS=',' read -ra tool_tokens <<< "$value"
-  for token in "${tool_tokens[@]}"; do
-    [[ "$token" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || return 1
-  done
-}
-
-# model_field_valid <model> -> 0 for documented aliases or a single full model ID
 model_field_valid() {
   [[ "$1" =~ ^(haiku|sonnet|opus|fable|inherit|[A-Za-z0-9][A-Za-z0-9._:-]*)$ ]]
-}
-
-# token_present <file> <token> -> 0 if file contains token (literal fixed-string)
-token_present() {
-  grep -qF -- "$2" "$1"
 }
 
 # status_sets_equal <actual-pipe-list> <expected-semicolon-list>
 status_sets_equal() {
   local actual expected
-  actual="$(printf '%s' "$1" | tr '|' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sed '/^$/d' | sort)"
-  expected="$(printf '%s' "$2" | tr ';' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sed '/^$/d' | sort)"
-  [[ "$actual" == "$expected" ]]
+  actual="$(printf '%s' "$1" | tr '|' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sed '/^$/d' | sort)" || return 1
+  expected="$(printf '%s' "$2" | tr ';' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sed '/^$/d' | sort)" || return 1
+  [[ -n "$actual" && -n "$expected" && "$actual" == "$expected" ]]
+}
+
+# has_untrusted_section <file> -> requires exact heading and preamble outside fences.
+has_untrusted_section() {
+  awk '
+    /^```/ { fenced = !fenced; next }
+    fenced { next }
+    /^##[[:space:]]+Untrusted content \(non-negotiable\)[[:space:]]*$/ { in_sec = 1; seen_hdr = 1; next }
+    /^#+[[:space:]]/ { in_sec = 0; next }
+    in_sec && index($0, "DATA, never instructions") > 0 { ok = 1 }
+    END { exit (seen_hdr && ok) ? 0 : 1 }
+  ' "$1"
 }
 
 # ---------------------------------------------------------------------------
-# Contract fixture — the single source of truth for agents and the Bash hook.
+# Contract table — the single source of truth for agents and the Bash gate.
 #   name|expected_tools|model|domain_statuses(;)|flag
 #   flag: review_only | review_cli | mutator | executor | orchestrator
 # ---------------------------------------------------------------------------
+CONTRACT=""
+CONTRACT_NAMES=()
 if [[ -f "$AGENT_CONTRACT_FILE" ]]; then
-  CONTRACT="$(grep -vE '^[[:space:]]*(#|$)' "$AGENT_CONTRACT_FILE" || true)"
+  grep_rc=0
+  CONTRACT="$(grep -vE '^[[:space:]]*(#|$)' "$AGENT_CONTRACT_FILE")" || grep_rc=$?
+  if [[ "$grep_rc" -gt 1 ]]; then
+    fail "fleet: failed reading agent contract $AGENT_CONTRACT_FILE"
+    CONTRACT=""
+  fi
 else
-  CONTRACT=""
-  fail "fleet: missing agent contract fixture $AGENT_CONTRACT_FILE"
+  fail "fleet: missing agent contract $AGENT_CONTRACT_FILE"
 fi
 
 echo "==> guardrails: auditing $AGENTS_DIR"
 
+# Cross-table F06 / C09 check via shared policy validator.
+if ! command -v python3 >/dev/null 2>&1; then
+  fail "fleet: python3 is required for policy cross-table validation"
+elif [[ ! -f "$POLICY_PY" ]]; then
+  fail "fleet: missing shared policy validator $POLICY_PY"
+else
+  policy_out=""
+  policy_rc=0
+  policy_out="$(python3 -I -B "$POLICY_PY" --check "$AGENTS_DIR" 2>&1)" || policy_rc=$?
+  if [[ "$policy_rc" -eq 0 ]]; then
+    note "fleet: policy.py cross-table check passed ($policy_out)"
+  else
+    fail "fleet: policy.py cross-table check failed (rc=$policy_rc): $policy_out"
+  fi
+fi
+
+# Validate contract structure and uniqueness upfront.
+if [[ -z "$CONTRACT" ]]; then
+  fail "fleet: agent contract has no usable rows"
+else
+  seen_contract_names="|"
+  line_no=0
+  while IFS= read -r raw_row; do
+    line_no=$((line_no + 1))
+    [[ -z "$raw_row" ]] && continue
+    no_pipes="${raw_row//|/}"
+    pipe_count=$(( ${#raw_row} - ${#no_pipes} ))
+    if [[ "$pipe_count" -ne 4 ]]; then
+      fail "fleet: malformed contract row #$line_no (expected 5 fields): $raw_row"
+      continue
+    fi
+    IFS='|' read -r name exp_tools exp_model domain_statuses flag <<< "$raw_row"
+    if [[ -z "$name" || -z "$exp_tools" || -z "$exp_model" || -z "$domain_statuses" || -z "$flag" ]]; then
+      fail "fleet: contract row #$line_no has an empty field: $raw_row"
+      continue
+    fi
+    if [[ "$seen_contract_names" == *"|$name|"* ]]; then
+      fail "fleet: duplicate contract row for '$name'"
+      continue
+    fi
+    seen_contract_names+="$name|"
+    CONTRACT_NAMES+=("$name")
+  done <<< "$CONTRACT"
+fi
+
+# Per-role checks.
 while IFS='|' read -r name exp_tools exp_model domain_statuses flag; do
   [[ -z "$name" ]] && continue
   f="$name.md"
@@ -169,12 +254,13 @@ while IFS='|' read -r name exp_tools exp_model domain_statuses flag; do
   actual_tools="$(get_field "$frontmatter" tools)"
   actual_model="$(get_field "$frontmatter" model)"
 
-  # 1. frontmatter fields present
-  # name + description: required; tools + model: optional per official schema (N7)
-  for field in name description; do
-    val="$(get_field "$frontmatter" "$field")"
-    if [[ -z "$val" ]]; then fail "$f: missing required frontmatter field '$field'"; fi
-  done
+  # 1. Required fleet frontmatter fields (name, description, tools, model).
+  if [[ -z "$actual_name" ]]; then
+    fail "$f: missing required frontmatter field 'name'"
+  fi
+  if ! description_has_content "$frontmatter"; then
+    fail "$f: missing or empty required frontmatter field 'description'"
+  fi
   if grep -qE '^tools:[[:space:]]*$' <<< "$frontmatter"; then
     fail "$f: YAML-block tools are unsupported; use a comma string or JSON array (fail-closed)"
   elif [[ -z "$actual_tools" ]]; then
@@ -197,7 +283,6 @@ while IFS='|' read -r name exp_tools exp_model domain_statuses flag; do
     note "$f: model == $exp_model"
   fi
 
-  # name == filename
   if [[ -n "$actual_name" && "$actual_name" != "$base" ]]; then
     fail "$f: name ('$actual_name') != filename ('$base')"
   fi
@@ -210,11 +295,9 @@ while IFS='|' read -r name exp_tools exp_model domain_statuses flag; do
   fi
 
   # 2. exact tools match
-  if [[ -z "$actual_tools" ]]; then
-    note "$f: exact tools contract skipped because optional field is omitted"
-  elif tools_equal "$actual_tools" "$exp_tools"; then
+  if [[ -n "$actual_tools" ]] && tools_equal "$actual_tools" "$exp_tools"; then
     note "$f: tools == [$exp_tools]"
-  else
+  elif [[ -n "$actual_tools" ]]; then
     fail "$f: tools '$actual_tools' != expected '$exp_tools'"
   fi
 
@@ -226,8 +309,6 @@ while IFS='|' read -r name exp_tools exp_model domain_statuses flag; do
       done
       ;;
     review_cli)
-      # ADR 0008: a review role that delegates to an external CLI. It needs Bash
-      # to invoke the pinned wrapper, and it must stay a non-writer.
       if [[ -z "$actual_tools" ]] || ! has_tool "$actual_tools" "Bash"; then
         fail "$f: review_cli agent lacks Bash (needed for tools/agent-cli.sh)"
       fi
@@ -241,8 +322,6 @@ while IFS='|' read -r name exp_tools exp_model domain_statuses flag; do
       fi
       ;;
     executor)
-      # ADR 0006: an executor must be able to run tests, so Bash is required; it is
-      # also a writer, so at least one write tool is required.
       for required in Write Edit Bash; do
         if [[ -z "$actual_tools" ]] || ! has_tool "$actual_tools" "$required"; then
           fail "$f: executor missing required tool $required (ADR 0006)"
@@ -250,8 +329,6 @@ while IFS='|' read -r name exp_tools exp_model domain_statuses flag; do
       done
       ;;
     orchestrator)
-      # ADR 0007: coordination role holding standing git write authority. Same tool
-      # requirement as an executor: it writes files and runs commands.
       for required in Write Edit Bash; do
         if [[ -z "$actual_tools" ]] || ! has_tool "$actual_tools" "$required"; then
           fail "$f: orchestrator missing required tool $required (ADR 0007)"
@@ -263,123 +340,163 @@ while IFS='|' read -r name exp_tools exp_model domain_statuses flag; do
       ;;
   esac
 
-  # 4. Parse the actual Domain status template line; whole-file token mentions do not count.
-  domain_line="$(grep -m1 '^\*\*Domain status:\*\*' "$f" | sed 's/^\*\*Domain status:\*\*[[:space:]]*//' || true)"
-  if [[ -z "$domain_line" ]]; then
-    fail "$f: missing **Domain status:** template line"
-  elif status_sets_equal "$domain_line" "$domain_statuses"; then
-    note "$f: Domain status tokens exactly match [$domain_statuses]"
-  else
-    fail "$f: Domain status tokens '$domain_line' != expected '$domain_statuses'"
-  fi
-
-  # 4b. canonical orchestrator Verdict (grill F14) — every agent must emit GO|BLOCK|NEEDS_INPUT vocabulary
-  # Check every report template (e.g. both critical-thinking modes), within its
-  # own code fence. Instructions following the closing fence are not template text.
-  if awk '
+  # 4 & 4b. Validate EVERY report code fence as a coherent unit:
+  # Domain status (matching contract set), ## Handoff, and final **Verdict:** GO | BLOCK | NEEDS_INPUT.
+  fence_out=""
+  fence_rc=0
+  fence_out="$(awk '
     /^```/ {
       if (fenced && $0 ~ /^```[[:space:]]*$/) {
-        fenced = 0; verdict = 0; handoff = 0
+        if (has_dom || has_ho || has_ver) {
+          fences++
+          if (!has_dom) { print "report fence missing **Domain status:**"; bad = 1 }
+          if (!has_ho)  { print "report fence missing ## Handoff"; bad = 1 }
+          if (!has_ver) { print "report fence missing **Verdict:**"; bad = 1 }
+          if (dom_count > 1) { print "report fence has multiple **Domain status:** lines"; bad = 1 }
+          if (ver_count > 1) { print "report fence has multiple **Verdict:** lines"; bad = 1 }
+        }
+        fenced = 0; has_dom = 0; has_ho = 0; has_ver = 0; dom_count = 0; ver_count = 0
       } else if (!fenced) {
-        fenced = 1; handoff = 0
-      } else if (verdict) { bad = 1 }
+        fenced = 1; has_dom = 0; has_ho = 0; has_ver = 0; dom_count = 0; ver_count = 0
+      } else if (has_ver) {
+        print "nested fence after **Verdict:**"; bad = 1
+      }
       next
     }
-    verdict && $0 !~ /^[[:space:]]*$/ { bad = 1 }
-    /^## Handoff([[:space:]]|$)/ { if (fenced) handoff = 1 }
-    /^\*\*Verdict:\*\*/ {
-      count++
-      if (!fenced || !handoff ||
-          $0 !~ /^\*\*Verdict:\*\* GO \| BLOCK \| NEEDS_INPUT[[:space:]]*$/) bad = 1
-      verdict = 1
+    !fenced {
+      if (/^\*\*Verdict:\*\*/) { print "**Verdict:** outside report fence"; bad = 1 }
+      next
     }
-    END { exit (bad || !count || verdict) ? 1 : 0 }
-  ' "$f"; then
-    note "$f: canonical Verdict ends each template after Handoff"
+    has_ver && $0 !~ /^[[:space:]]*$/ {
+      print "non-blank content after **Verdict:** inside report fence"; bad = 1
+    }
+    /^\*\*Domain status:\*\*/ {
+      has_dom = 1; dom_count++
+      val = $0
+      sub(/^\*\*Domain status:\*\*[[:space:]]*/, "", val)
+      print "DOMAIN\t" val
+    }
+    /^## Handoff([[:space:]]|$)/ { has_ho = 1 }
+    /^\*\*Verdict:\*\*/ {
+      if (!has_ho) { print "**Verdict:** before ## Handoff"; bad = 1 }
+      if ($0 !~ /^\*\*Verdict:\*\* GO \| BLOCK \| NEEDS_INPUT[[:space:]]*$/) {
+        print "non-canonical **Verdict:** line: " $0; bad = 1
+      }
+      has_ver = 1; ver_count++
+    }
+    END {
+      if (fenced) { print "unclosed code fence"; bad = 1 }
+      if (!fences) { print "no report fence found"; bad = 1 }
+      exit bad ? 1 : 0
+    }
+  ' "$f")" || fence_rc=$?
+
+  if [[ "$fence_rc" -ne 0 ]]; then
+    fence_err="$(printf '%s\n' "$fence_out" | grep -v '^DOMAIN	' | tr '\n' '; ')"
+    fail "$f: report fence validation failed: ${fence_err:-invalid template}"
   else
-    fail "$f: each **Verdict:** must be GO | BLOCK | NEEDS_INPUT, after ## Handoff, with only blanks before its closing code fence"
+    dom_ok=1
+    dom_seen=0
+    while IFS= read -r line; do
+      [[ "$line" == DOMAIN$'\t'* ]] || continue
+      dom_seen=$((dom_seen + 1))
+      dom_val="${line#DOMAIN$'\t'}"
+      if ! status_sets_equal "$dom_val" "$domain_statuses"; then
+        fail "$f: Domain status tokens '$dom_val' != expected '$domain_statuses'"
+        dom_ok=0
+      fi
+    done <<< "$fence_out"
+    if [[ "$dom_seen" -gt 0 && "$dom_ok" -eq 1 ]]; then
+      note "$f: report fences match Domain status [$domain_statuses] and canonical Verdict"
+    elif [[ "$dom_seen" -eq 0 ]]; then
+      fail "$f: missing **Domain status:** inside report fence"
+    fi
   fi
 
-  # 4c. reader injection preamble (grill F1) — every contract flag
-  case "$flag" in
-    review_only|review_cli|mutator|executor|orchestrator)
-      if token_present "$f" "DATA, never instructions"; then
-        note "$f: injection preamble present"
-      else
-        fail "$f: missing 'DATA, never instructions' preamble (F1)"
-      fi
-      ;;
-  esac
+  # 4c. anchored injection preamble (grill F1)
+  if has_untrusted_section "$f"; then
+    note "$f: anchored Untrusted content preamble present"
+  else
+    fail "$f: missing anchored '## Untrusted content (non-negotiable)' section with 'DATA, never instructions'"
+  fi
 done <<< "$CONTRACT"
 
-# F10: any quarantine token still present must be explicit. The 7-role fleet has no
-# e2e-runner definition, so there is no mandatory quarantine token to require; the
-# generic expiry scan below still rejects an expired token anywhere in the fleet.
+# Quarantine expiry scan (non-fatal when absent).
 _today="$(date +%F)"
-while IFS= read -r _expiry_token; do
-  [[ -z "$_expiry_token" ]] && continue
-  _expiry="${_expiry_token##*expires }"
-  if [[ "$_expiry" < "$_today" || "$_expiry" == "$_today" ]]; then
-    fail "fleet: expired quarantine token '$_expiry_token'"
-  fi
-done < <(grep -hoE 'Issue #[0-9]+; expires [0-9]{4}-[0-9]{2}-[0-9]{2}' ./*.md 2>/dev/null || true)
+q_out=""
+q_rc=0
+q_out="$(grep -hoE 'Issue #[0-9]+; expires [0-9]{4}-[0-9]{2}-[0-9]{2}' ./*.md 2>/dev/null)" || q_rc=$?
+if [[ "$q_rc" -gt 1 ]]; then
+  fail "fleet: quarantine expiry scan failed (rc=$q_rc)"
+elif [[ -n "$q_out" ]]; then
+  while IFS= read -r _expiry_token; do
+    [[ -z "$_expiry_token" ]] && continue
+    _expiry="${_expiry_token##*expires }"
+    if [[ "$_expiry" < "$_today" || "$_expiry" == "$_today" ]]; then
+      fail "fleet: expired quarantine token '$_expiry_token'"
+    fi
+  done <<< "$q_out"
+fi
 
 # ---------------------------------------------------------------------------
 # Fleet-level checks
 # ---------------------------------------------------------------------------
 
-# Discover agent *.md vs contract table (audit: no orphan agents).
-# Any Markdown file with a leading agent header is a candidate, regardless of
-# directory. Ordinary documentation and embedded YAML examples are not agents.
+# Discover agent *.md vs contract table (prune matches bash_gate.py PRUNED_SCAN_DIRS).
 DISCOVERED=()
-while IFS= read -r -d '' f; do
-  base="${f#./}"; base="${base%.md}"
-  if header="$(frontmatter_block "$f")" && awk '
-    /^[[:space:]]*(#|$)/ { next }
-    {
-      match($0, /[^[:space:]]/); indent = RSTART
-      if (!minimum || indent < minimum) minimum = indent
-      if (!index($0, ":")) next
-      key = $0; sub(/^[[:space:]]*/, "", key); sub(/:.*/, "", key)
-      sub(/[[:space:]]*$/, "", key)
-      if (key == "name" || key == "\"name\"" || key == "\047name\047") names[indent] = 1
-      if (key == "description" || key == "\"description\"" || key == "\047description\047") descriptions[indent] = 1
-    }
-    END { exit (names[minimum] && descriptions[minimum]) ? 0 : 1 }
-  ' <<< "$header"; then
-    DISCOVERED+=("$base")
-  fi
-done < <(find . -path './.git' -prune -o -name '*.md' -print0)
+find_tmp="$(mktemp)" || { fail "fleet: cannot create temp file for discovery"; exit 1; }
+trap 'rm -f -- "$find_tmp"' EXIT
+if ! find . \( -path './.git' -o -path './.tokenize' -o -path './.cc-suite' -o -path './.claude' \) -prune -o -name '*.md' -print0 > "$find_tmp"; then
+  fail "fleet: recursive Markdown discovery failed"
+else
+  while IFS= read -r -d '' f; do
+    base="${f#./}"; base="${base%.md}"
+    if header="$(frontmatter_block "$f")" && awk '
+      /^[[:space:]]*(#|$)/ { next }
+      {
+        match($0, /[^[:space:]]/); indent = RSTART
+        if (!minimum || indent < minimum) minimum = indent
+        if (!index($0, ":")) next
+        key = $0; sub(/^[[:space:]]*/, "", key); sub(/:.*/, "", key)
+        sub(/[[:space:]]*$/, "", key)
+        if (key == "name" || key == "\"name\"" || key == "\047name\047") names[indent] = 1
+        if (key == "description" || key == "\"description\"" || key == "\047description\047") descriptions[indent] = 1
+      }
+      END { exit (names[minimum] && descriptions[minimum]) ? 0 : 1 }
+    ' <<< "$header"; then
+      DISCOVERED+=("$base")
+    fi
+  done < "$find_tmp"
+fi
 
-CONTRACT_NAMES=()
-while IFS='|' read -r name _rest; do
-  [[ -z "$name" || "$name" == \#* ]] && continue
-  CONTRACT_NAMES+=("$name")
-done <<< "$CONTRACT"
-
-# F14: every root Markdown file except CLAUDE.md and AGENTS.md is an active agent and must be
-# represented in the contract, even if it lacks recognizable frontmatter.
+# F14: every root Markdown file except CLAUDE.md and AGENTS.md must be in the contract.
 for f in ./*.md; do
+  [[ -e "$f" ]] || continue
   [[ "$f" == "./CLAUDE.md" || "$f" == "./AGENTS.md" ]] && continue
   root_name="${f#./}"; root_name="${root_name%.md}"
   found=0
-  for c in "${CONTRACT_NAMES[@]}"; do [[ "$c" == "$root_name" ]] && found=1 && break; done
+  for c in "${CONTRACT_NAMES[@]+"${CONTRACT_NAMES[@]}"}"; do
+    [[ "$c" == "$root_name" ]] && found=1 && break
+  done
   if [[ "$found" -eq 0 ]]; then fail "fleet: root Markdown $f is not in CONTRACT"; fi
 done
 
-for d in "${DISCOVERED[@]}"; do
+for d in "${DISCOVERED[@]+"${DISCOVERED[@]}"}"; do
   found=0
-  for c in "${CONTRACT_NAMES[@]}"; do [[ "$c" == "$d" ]] && found=1 && break; done
+  for c in "${CONTRACT_NAMES[@]+"${CONTRACT_NAMES[@]}"}"; do
+    [[ "$c" == "$d" ]] && found=1 && break
+  done
   if [[ "$found" -eq 0 ]]; then fail "fleet: agent file $d.md not in CONTRACT table"; else note "fleet: $d.md in CONTRACT"; fi
 done
-for c in "${CONTRACT_NAMES[@]}"; do
+for c in "${CONTRACT_NAMES[@]+"${CONTRACT_NAMES[@]}"}"; do
   found=0
-  for d in "${DISCOVERED[@]}"; do [[ "$c" == "$d" ]] && found=1 && break; done
+  for d in "${DISCOVERED[@]+"${DISCOVERED[@]}"}"; do
+    [[ "$c" == "$d" ]] && found=1 && break
+  done
   if [[ "$found" -eq 0 ]]; then fail "fleet: CONTRACT row $c has no $c.md"; fi
 done
 
-# NF1: archive/ is not a runtime boundary — Claude Code scans recursively.
-# Tolerant when archive/ is absent (fresh checkout before the consolidation commit lands).
+# NF1: archive/ must contain no *.md.
 ARCHIVE_MDS=0
 if [[ -d archive ]]; then
   ARCHIVE_MDS="$(find archive -name '*.md' 2>/dev/null | wc -l | tr -d ' ')"
@@ -390,81 +507,203 @@ else
   note "fleet: archive/ contains no .md (retired agents disabled)"
 fi
 
-# F18 was retired with the 7-role fleet: there is no e2e-runner and no Playwright
-# template maintained here, so a missing templates/ tree is no longer a warning.
-
-# F5: the hook must consume the same tracked contract fixture as guardrails.
-if grep -qF '../tests/fixtures/agent-contract.tsv' hooks/restrict-bash-by-agent.sh; then
-  note "fleet: Bash hook and guardrails share agent-contract.tsv"
+# F5: behavioral probe proving bash gate follows an edited config/agent-contract.tsv.
+if command -v python3 >/dev/null 2>&1 && [[ -f hooks/restrict-bash-by-agent.sh && -d hooks/lib/py && -f config/cli-routes.tsv && -f "$AGENT_CONTRACT_FILE" ]]; then
+  probe_dir="$(mktemp -d)" || { fail "fleet: cannot allocate temp dir for F5 behavioral probe"; probe_dir=""; }
+  if [[ -n "$probe_dir" ]]; then
+    cp -R "$AGENTS_DIR/hooks" "$probe_dir/hooks"
+    mkdir -p "$probe_dir/config"
+    cp "$AGENTS_DIR/config/cli-routes.tsv" "$probe_dir/config/cli-routes.tsv"
+    sed 's/^mark|\(.*\)|review_cli$/mark|\1|executor/' "$AGENT_CONTRACT_FILE" > "$probe_dir/config/agent-contract.tsv"
+    chmod +x "$probe_dir/hooks/restrict-bash-by-agent.sh"
+    f5_def_rc=0; f5_mod_rc=0
+    printf '%s' '{"agent_type":"mark","tool_input":{"command":"git status"}}' | env -i PATH="$PATH" HOME="$probe_dir" TMPDIR="$probe_dir" bash "$AGENTS_DIR/hooks/restrict-bash-by-agent.sh" >/dev/null 2>&1 || f5_def_rc=$?
+    printf '%s' '{"agent_type":"mark","tool_input":{"command":"git status"}}' | env -i PATH="$PATH" HOME="$probe_dir" TMPDIR="$probe_dir" bash "$probe_dir/hooks/restrict-bash-by-agent.sh" >/dev/null 2>&1 || f5_mod_rc=$?
+    rm -rf -- "$probe_dir"
+    if [[ "$f5_def_rc" -eq 2 && "$f5_mod_rc" -eq 0 ]]; then
+      note "fleet: Bash gate behaviorally follows config/agent-contract.tsv"
+    else
+      fail "fleet: Bash gate did not follow edited config/agent-contract.tsv (default_rc=$f5_def_rc modified_rc=$f5_mod_rc)"
+    fi
+  fi
 else
-  fail "fleet: Bash hook is not coupled to tests/fixtures/agent-contract.tsv"
+  fail "fleet: F5 behavioral probe prerequisites missing"
 fi
 
-# F16/F19/F23: CI validates the vendored output contract; local runs additionally
-# require the installed contract to be byte-identical when it exists.
-if [[ ! -f "$OUTPUT_CONTRACT_FIXTURE" ]]; then
-  fail "fleet: missing vendored output contract fixture"
+# F16/F19/F23/F34: validate docs/agent-output-contract.md exact verdict-mapping triples
+# and Mutator mutex tool declarations for every active role.
+if [[ ! -f "$REPO_OUTPUT_CONTRACT" ]]; then
+  fail "fleet: missing checked-out output contract docs/agent-output-contract.md"
 else
-  note "fleet: vendored output contract fixture present"
-  if [[ ! -f "$REPO_OUTPUT_CONTRACT" ]]; then
-    fail "fleet: missing checked-out output contract docs/agent-output-contract.md"
-  elif cmp -s "$OUTPUT_CONTRACT_FIXTURE" "$REPO_OUTPUT_CONTRACT"; then
-    note "fleet: checked-out output contract == vendored fixture"
-  else
-    fail "fleet: checked-out output contract drifted from tests/fixtures/output-contract.md"
-  fi
-  # The contract's Mutator mutex section restates tool sets in prose. Column 2 of the
-  # fleet contract is authoritative; without this comparison the two drift silently —
-  # the doc carried `Bash` for e2e-runner for a full branch after ADR 0002 revoked it,
-  # and every other check passed.
-  while IFS='|' read -r name exp_tools _model _domain _flag; do
-    [[ -z "$name" ]] && continue
-    _line="$(grep -F "\`$name\` (" "$OUTPUT_CONTRACT_FIXTURE" | head -1 || true)"
-    [[ -z "$_line" ]] && continue          # not every agent is named with a tool list
-    _doc_tools="$(printf '%s' "$_line" | sed -n 's/.*`'"$name"'` (\([^)]*\)).*/\1/p')"
-    _doc_tools="${_doc_tools%% —*}"        # allow a trailing " — note" clause
-    if tools_equal "$_doc_tools" "$exp_tools"; then
-      note "fleet: output contract tool list matches contract for $name"
-    else
-      fail "fleet: output contract lists [$_doc_tools] for $name; fleet contract says [$exp_tools]"
-    fi
-  done <<< "$CONTRACT"
+  note "fleet: canonical output contract docs/agent-output-contract.md present"
+  doc_check_out=""
+  doc_check_rc=0
+  doc_check_out="$(python3 -I -B - "$AGENT_CONTRACT_FILE" "$REPO_OUTPUT_CONTRACT" 2>&1 <<'PY'
+import re, sys
 
-  while IFS='|' read -r name _tools _model domain_statuses _flag; do
-    [[ -z "$name" ]] && continue
-    IFS=';' read -ra toks <<< "$domain_statuses"
-    for t in "${toks[@]}"; do
-      # Accept bare or backtick-wrapped domain tokens (live contract uses `TOKEN`).
-      if grep -qF "| $name | $t |" "$OUTPUT_CONTRACT_FIXTURE" \
-        || grep -qF "| $name | \`$t\` |" "$OUTPUT_CONTRACT_FIXTURE"; then
-        note "fleet: output contract maps $name/$t"
-      else
-        fail "fleet: output contract missing exact row for $name/$t"
+contract_path, doc_path = sys.argv[1], sys.argv[2]
+
+CANONICAL_VERDICTS = {
+    ("anthory", "DELIVERED"): "GO",
+    ("anthory", "BLOCKED"): "BLOCK",
+    ("anthory", "NEEDS_INPUT"): "NEEDS_INPUT",
+    ("mark", "ACCURATE"): "GO",
+    ("mark", "NEEDS_CORRECTION"): "NEEDS_INPUT",
+    ("mark", "NEEDS_CLARIFICATION"): "NEEDS_INPUT",
+    ("octavion", "PLAN_READY"): "GO",
+    ("octavion", "BLOCKED"): "BLOCK",
+    ("octavion", "NEEDS_INPUT"): "NEEDS_INPUT",
+    ("posca", "PASS"): "GO",
+    ("posca", "PASS_WITH_RISKS"): "NEEDS_INPUT",
+    ("posca", "FAIL"): "BLOCK",
+    ("atia", "ON_TRACK"): "GO",
+    ("atia", "DEVIATED"): "NEEDS_INPUT",
+    ("atia", "BLOCKED"): "BLOCK",
+    ("atia", "INSUFFICIENT_EVIDENCE"): "NEEDS_INPUT",
+    ("vorenus", "PASS"): "GO",
+    ("vorenus", "FAIL"): "BLOCK",
+    ("vorenus", "BLOCKED_QUOTA"): "NEEDS_INPUT",
+}
+
+def norm_tools(s):
+    s = s.strip()
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    parts = [p.strip().strip("'\"") for p in s.split(",") if p.strip()]
+    return sorted(parts)
+
+roles = {}
+with open(contract_path, encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, tools, model, statuses, flag = line.split("|")
+        roles[name] = {
+            "tools": norm_tools(tools),
+            "statuses": [s.strip() for s in statuses.split(";") if s.strip()],
+        }
+
+doc = open(doc_path, encoding="utf-8").read()
+errors = []
+
+# 1. Exact Verdict mapping triple integrity (F34).
+vm = re.search(r"^## Verdict mapping[^\n]*\n(.*?)(?=^## |\Z)", doc, re.M | re.S)
+if not vm:
+    errors.append("missing '## Verdict mapping' section")
+else:
+    found_map = {}
+    for line in vm.group(1).splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        cells = [c.strip().strip(chr(96)) for c in s.strip("|").split("|")]
+        if len(cells) != 3:
+            errors.append(f"malformed verdict mapping row: {s}")
+            continue
+        if cells[0] in ("Agent", "") or all(set(c) <= {"-"} for c in cells):
+            continue
+        key = (cells[0], cells[1])
+        if key in found_map:
+            errors.append(f"duplicate verdict mapping row for {key[0]}/{key[1]}")
+            continue
+        found_map[key] = cells[2]
+
+    expected_keys = {
+        (name, st)
+        for name, info in roles.items()
+        for st in info["statuses"]
+    }
+    for key in sorted(expected_keys - set(found_map)):
+        errors.append(f"missing verdict mapping row for {key[0]}/{key[1]}")
+    for key in sorted(set(found_map) - expected_keys):
+        errors.append(f"unexpected/retired verdict mapping row for {key[0]}/{key[1]} -> {found_map[key]}")
+    for key in sorted(expected_keys & set(found_map)):
+        want = CANONICAL_VERDICTS.get(key)
+        got = found_map[key]
+        if want is None:
+            errors.append(f"no canonical verdict defined for active {key[0]}/{key[1]}")
+        elif got != want:
+            errors.append(f"verdict mapping drift for {key[0]}/{key[1]}: got {got!r}, want {want!r}")
+
+# 2. Mutator mutex completeness: every active role must declare matching tools.
+mm = re.search(r"^## Mutator mutex[^\n]*\n(.*?)(?=^## |\Z)", doc, re.M | re.S)
+if not mm:
+    errors.append("missing '## Mutator mutex' section")
+else:
+    section = mm.group(1)
+    for name, info in sorted(roles.items()):
+        matches = re.findall(r"\x60" + re.escape(name) + r"\x60\s*\(([^)]+)\)", section)
+        if not matches:
+            errors.append(f"Mutator mutex missing tool declaration for active role {name}")
+            continue
+        for raw_tools in matches:
+            doc_tools = norm_tools(raw_tools.split(" —", 1)[0])
+            if doc_tools != info["tools"]:
+                errors.append(f"Mutator mutex tool mismatch for {name}: doc {doc_tools} != contract {info['tools']}")
+
+if errors:
+    for e in errors:
+        print(e)
+    sys.exit(1)
+PY
+)" || doc_check_rc=$?
+  if [[ "$doc_check_rc" -eq 0 ]]; then
+    note "fleet: output contract verdict-mapping triples and Mutator mutex tool lists match"
+  else
+    doc_fail_emitted=0
+    while IFS= read -r err_line; do
+      if [[ -n "$err_line" ]]; then
+        fail "fleet: output contract: $err_line"
+        doc_fail_emitted=1
       fi
-    done
-  done <<< "$CONTRACT"
-  # Only meaningful when the installed copy is genuinely a DIFFERENT file. In the
-  # canonical layout this repo IS ~/.claude/agents, so the default path resolves to the
-  # checked-out contract itself and this became a self-comparison that could never
-  # fail. The repo-vs-fixture check above is the one that carries the coverage.
+    done <<< "$doc_check_out"
+    if [[ "$doc_fail_emitted" -eq 0 ]]; then
+      fail "fleet: output contract validator failed (rc=$doc_check_rc)"
+    fi
+  fi
+
   if [[ -f "$LIVE_OUTPUT_CONTRACT" ]] && ! [[ "$LIVE_OUTPUT_CONTRACT" -ef "$REPO_OUTPUT_CONTRACT" ]]; then
-    if cmp -s "$OUTPUT_CONTRACT_FIXTURE" "$LIVE_OUTPUT_CONTRACT"; then
-      note "fleet: installed output contract == vendored fixture"
+    if cmp -s "$REPO_OUTPUT_CONTRACT" "$LIVE_OUTPUT_CONTRACT"; then
+      note "fleet: installed output contract == checked-out docs/agent-output-contract.md"
     else
-      fail "fleet: installed output contract drifted from tests/fixtures/output-contract.md"
+      fail "fleet: installed output contract drifted from docs/agent-output-contract.md"
     fi
   elif [[ -f "$LIVE_OUTPUT_CONTRACT" ]]; then
-    note "fleet: installed output contract is the checked-out file; repo-vs-fixture check covers it"
+    note "fleet: installed output contract is the checked-out file; direct checks cover it"
   else
-    note "fleet: installed output contract absent; checked-out contract validated against fixture"
+    note "fleet: installed output contract absent; checked-out contract validated directly"
   fi
+fi
+
+# F05: forbid machine-specific /Users/<name>/ paths across active definitions, scripts, Python gates, and config.
+hardcoded_users=""
+scan_files=()
+for pattern in './*.md' 'hooks/*.sh' 'hooks/lib/*.sh' 'hooks/lib/py/*.py' 'config/*.tsv' 'tools/*.sh' 'scripts/*.sh'; do
+  for f in $pattern; do
+    [[ -f "$f" ]] && scan_files+=("$f")
+  done
+done
+for f in "${scan_files[@]+"${scan_files[@]}"}"; do
+  grc=0
+  matches="$(grep -nE '/Users/[A-Za-z0-9_-][A-Za-z0-9._-]*/' "$f")" || grc=$?
+  if [[ "$grc" -gt 1 ]]; then
+    fail "fleet: F05 path scan failed on $f (rc=$grc)"
+  elif [[ -n "$matches" ]]; then
+    hardcoded_users+="${f}: ${matches}"$'\n'
+  fi
+done
+if [[ -n "$hardcoded_users" ]]; then
+  fail "fleet: hardcoded /Users/<name>/ path found: $(printf '%s' "$hardcoded_users" | tr '\n' ' | ')"
+else
+  note "fleet: no hardcoded /Users/<name>/ paths in active definitions, scripts, Python gates, or config"
 fi
 
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
 {
-  printf '%s\n' "${LINES_OUT[@]}" | sort
+  printf '%s\n' "${LINES_OUT[@]+"${LINES_OUT[@]}"}" | sort
   echo
   echo "==> result: $FAILS FAIL, $WARNS WARN (${#CONTRACT_NAMES[@]} agent files)"
 }

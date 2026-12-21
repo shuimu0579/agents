@@ -1,14 +1,16 @@
 ---
-description: "Canonical severity scale, verdict vocabulary, and report skeleton for the 7-role fleet. Referenced by agents/*.md to stay in sync."
+description: "Canonical severity scale, verdict vocabulary, and report skeleton for the 6-role fleet. Referenced by agents/*.md to stay in sync."
 ---
 
 # Agent Output Contract (canonical)
 
 > Single source of truth for severity definitions, the orchestrator-facing verdict
-> vocabulary, and the report skeleton. Agent prompts say "Severity and verdict follow
-> `~/.claude/agents/docs/agent-output-contract.md`" rather than re-declaring them (grill F16).
-> The **Verdict mapping** table lets a meta-orchestrator normalize any agent's domain
-> status to the canonical `Verdict` below.
+> vocabulary, and universal report-skeleton fields. Universal required fields across
+> all 6 roles are `**Domain status:**`, `**Scope:**`, `## Handoff`, and final
+> `**Verdict:** GO | BLOCK | NEEDS_INPUT`; middle sections (`## Findings`, `## Good`,
+> or role-specific headings) adapt to each role's deliverable format. Agent prompts
+> reference `~/.claude/agents/docs/agent-output-contract.md` rather than duplicating
+> the full severity table (grill F16).
 
 ## Severity scale
 
@@ -39,14 +41,16 @@ Agents ALSO emit a domain sub-status. The Verdict mapping below normalizes every
 domain status to one canonical verdict. Match tokens exactly; `BLOCKED_QUOTA` is not
 `BLOCKED`, and `PASS_WITH_RISKS` is not `PASS`.
 
-## Active fleet (7 roles)
+## Active fleet (6 roles)
 
-`anthory`, `mark`, `octavion`, `posca`, `atia`, `vorenus`, `pullo`.
+`anthory`, `mark`, `octavion`, `posca`, `atia`, `vorenus`.
 
-The six legacy roles (`architect`, `code-reviewer`, `security-reviewer`,
-`e2e-runner`, `_xixi`, `_critical_thinking`) are retired. Their definitions and
-contract rows are gone; an identity with neither a `.md` nor a contract row is
-out of this gate's scope (ADR 0005).
+The seven legacy roles (`architect`, `code-reviewer`, `security-reviewer`,
+`e2e-runner`, `_xixi`, `_critical_thinking`, `pullo`) are retired (`pullo` per
+ADR 0025 / `F15`: cross-vendor quota fallback now lives directly in `vorenus`'s
+route chain in `config/cli-routes.tsv`). Their definitions and contract rows are
+gone; an identity with neither a `.md` nor a contract row is out of this gate's
+scope (ADR 0005).
 
 ## Verdict mapping (domain status → canonical)
 
@@ -71,10 +75,6 @@ out of this gate's scope (ADR 0005).
 | vorenus | PASS | GO |
 | vorenus | FAIL | BLOCK |
 | vorenus | BLOCKED_QUOTA | NEEDS_INPUT |
-| pullo | PASS | GO |
-| pullo | FAIL | BLOCK |
-| pullo | BLOCKED | BLOCK |
-| pullo | NEEDS_INPUT | NEEDS_INPUT |
 
 ## Report skeleton (required)
 
@@ -102,7 +102,7 @@ out of this gate's scope (ADR 0005).
 
 ```
 main session → mark (intent check) → octavion (plan) → posca (plan review)
-  → vorenus (execute; pullo only when vorenus is explicitly out of quota)
+  → vorenus (execute; cross-vendor fallback chain in config/cli-routes.tsv handles quota)
   → posca (result review + ledger) → anthory (summary to the user)
 atia (process spot check) runs on demand, not as a mandatory step
 ```
@@ -112,11 +112,10 @@ arrow order above.
 
 ## Mutator mutex
 
-- Repo mutator (primary): `vorenus` (Read, Write, Edit, Bash, Grep, Glob, WebSearch, WebFetch). Only one repo mutator instance runs at a time.
-- Repo mutator (fallback): `pullo` (Read, Write, Edit, Bash, Grep, Glob, WebSearch, WebFetch) — only when `vorenus` is explicitly out of quota. Never take over on an ordinary timeout or error.
+- Repo mutator (primary): `vorenus` (Read, Write, Edit, Bash, Grep, Glob, WebSearch, WebFetch). Only one repo mutator instance runs at a time; cross-vendor quota fallback is configured in `config/cli-routes.tsv` (ADR 0025).
 - Ledger writer: `posca` (Read, Write, Edit, Bash, Grep, Glob, WebSearch, WebFetch) writes audit records only, not implementation.
-- Review roles (no Write/Edit; Bash only for `tools/agent-cli.sh`, may run in parallel): `mark` (Read, Grep, Glob, Bash, WebSearch, WebFetch), `octavion` (Read, Grep, Glob, Bash, WebSearch, WebFetch), `atia` (Read, Grep, Glob, Bash, WebSearch, WebFetch).
-- Orchestrator: `anthory` (Read, Write, Edit, Bash, Grep, Glob, Agent, WebSearch, WebFetch) — executor allowlist plus standing git write authority including `push`/`reset --hard`/`clean` (ADR 0007). Not a repo mutator: implementation still goes to `vorenus`/`pullo`.
+- Review roles (no Write/Edit; Bash only for `tools/agent-cli.sh` in read-only sandbox per ADR 0022, may run in parallel): `mark` (Read, Grep, Glob, Bash, WebSearch, WebFetch), `octavion` (Read, Grep, Glob, Bash, WebSearch, WebFetch), `atia` (Read, Grep, Glob, Bash, WebSearch, WebFetch).
+- Orchestrator: `anthory` (Read, Write, Edit, Bash, Grep, Glob, Agent, WebSearch, WebFetch) — executor allowlist plus standing git write authority including `push`/`reset --hard`/`clean` (ADR 0007). Not a repo mutator: implementation still goes to `vorenus`.
 
-Every tool list above restates column 2 of `tests/fixtures/agent-contract.tsv`;
+Every tool list above restates column 2 of `config/agent-contract.tsv`;
 that column is authoritative if the two ever disagree.

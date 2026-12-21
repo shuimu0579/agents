@@ -1,15 +1,14 @@
 .DS_Store
 *.log
 .claude/
+__pycache__/
+*.py[cod]
 
 # nlpm generated artifacts
 .claude/nlpm-history.json
 
 # local ui-tokenize session noise
 .tokenize/
-# approvals store (transient one-shot approval tokens)
-hooks/approvals/*
-!hooks/approvals/README.md
 
 # secrets and local environment
 .env
@@ -17,7 +16,7 @@ hooks/approvals/*
 !.env.example
 !.env.sample
 
-# Playwright artifacts and auth state (templates/playwright.config.ts.tmpl)
+# Playwright artifacts and auth state (project-supplied E2E runners)
 test-results/
 playwright-report/
 blob-report/

@@ -1,0 +1,8 @@
+# role|access_mode|chain (comma-separated backend:model attempts; ADR 0008/0018, F06/F15)
+# access_mode: readonly | full
+anthory|full|agy:claude-opus-5-5-high,agy:gemini-pro-orchestrator,agy:gemini-pro-orchestrator-neon
+mark|readonly|agy:gemini-helium-xhigh
+octavion|readonly|codex:gpt-6.2-sol
+posca|full|agy:gemini-4-carbon-high,agy:gemini-pro-orchestrator-neon
+atia|readonly|grok:grok-4.7
+vorenus|full|agy:gemini-pro-orchestrator-neon,codex:gpt-6.2-sol
