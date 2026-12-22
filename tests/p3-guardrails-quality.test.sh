@@ -537,6 +537,112 @@ s = s + "\nRun bash ~/.claude/agents/tools/agent-cli.sh mark \"see bash ~/.claud
 assert_gate_rejects "#33a10r quoted mention followed by ;wrong-role call is rejected" \
   "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
 restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\necho \"$((\n  1 << 2\n))\"\nbash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10s1 double-quoted multiline arithmetic shift does not swallow wrong-role call" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\necho \"line1\n1 << 2\"\nbash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10s2 multiline double-quoted string containing shift does not swallow wrong-role call" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "cat <<EOF\nhello \\\nEOF\n" + old, 1).replace("\"\n```", "\"\nEOF\n```", 1)
+'
+assert_gate_rejects "#33a10t1 unquoted heredoc continuation prevents premature delimiter termination" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "cat <<\x27EOF\x27\nhello \\\nEOF\n" + old, 1)
+'
+if run_isolated_gate >/dev/null; then
+  ok "#33a10t2 quoted heredoc ignores trailing backslash before delimiter"
+else
+  bad "#33a10t2 quoted heredoc was falsely rejected"
+fi
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\ncat <<EOF\nEO\\\nF\nbash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10t3 unquoted heredoc continued delimiter terminates heredoc" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "echo \x27data\n" + old, 1).replace("\"\n```", "\"\nend\x27\n```", 1)
+'
+assert_gate_rejects "#33a10u1 wrapper inside multiline single-quoted string cannot satisfy canonical call" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\necho \x27data\nend\x27; bash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10u2 command after multiline single-quoted string close is checked" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "echo \"data\nend\" " + old, 1)
+'
+assert_gate_rejects "#33a10u3 trailing arg without separator after multiline quote cannot satisfy canonical call" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "echo \"data\nend\" 2>&1 " + old, 1)
+'
+assert_gate_rejects "#33a10u4 redirection after multiline quote is not treated as command separator" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "echo \"data\nend\" >| " + old, 1)
+'
+assert_gate_rejects "#33a10u5 clobber redirection >| after multiline quote is not treated as command separator" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\necho \"data\nend\" >| /dev/null | bash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10u6 real pipe after >| redirection is still checked" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\ncat <<\"E\\\"OF\"\ndata\nE\"OF\nbash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10v1 escaped quote in double-quoted heredoc delimiter terminates properly" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\ncat <<\"E\\\\OF\"\ndata\nE\\OF\nbash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10v2 escaped backslash in double-quoted heredoc delimiter terminates properly" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
 
 # --- #33b2: F31 Chinese-adjacent quoted & backtick access_mode conflict ---
 protect mark.md

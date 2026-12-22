@@ -73,6 +73,10 @@ jobs:
               sys.exit("error: no Python files found")
           issues = []
 
+          EAGER_CONSUMERS = frozenset(
+              {"list", "tuple", "set", "frozenset", "dict", "sum", "min", "max", "sorted", "any", "all", "next"}
+          )
+
           class _Scope:
               def __init__(self, kind, parent=None):
                   self.kind = kind
@@ -80,7 +84,10 @@ jobs:
                   self.defs = {}
                   self.bound_names = set()
                   self.used = set()
-                  self.closure_used = set()
+                  self.deferred_loads = {}
+                  self.deferred_reachable = {}
+                  self.escaped_closures = set()
+                  self.genexp_writes = {}
                   self.loads = set()
                   self.globals = set()
                   self.nonlocals = set()
@@ -129,7 +136,14 @@ jobs:
                   for p in pat.kwd_patterns:
                       _collect_pattern_names(p, out)
 
-          def _collect_scope_bindings(stmts):
+          def _is_irrefutable_pattern(pat):
+              if hasattr(ast, "MatchAs") and isinstance(pat, ast.MatchAs):
+                  return pat.pattern is None
+              if hasattr(ast, "MatchOr") and isinstance(pat, ast.MatchOr):
+                  return any(_is_irrefutable_pattern(p) for p in pat.patterns)
+              return False
+
+          def _collect_scope_bindings(stmts, is_function=False):
               bound, globs, nonlocs = set(), set(), set()
 
               def _walk_expr_walrus(node):
@@ -211,9 +225,13 @@ jobs:
                       _walk(node.value)
                       return
                   if isinstance(node, ast.AnnAssign):
+                      if node.annotation is not None:
+                          _walk_expr_walrus(node.annotation)
                       if node.value is not None:
                           _collect_target_names(node.target, bound)
                           _walk(node.value)
+                      elif is_function and node.simple and isinstance(node.target, ast.Name):
+                          bound.add(node.target.id)
                       return
                   if isinstance(node, (ast.For, ast.AsyncFor)):
                       _collect_target_names(node.target, bound)
@@ -240,6 +258,17 @@ jobs:
                   self.path = path
                   self.root = _Scope("module", None)
                   self.cur = self.root
+                  self.seen_unused = set()
+                  self._genexp_write_stack = []
+                  self._last_genexp_writes = []
+
+              def report_unused(self, lineno, name, kind_label="import", detail=None):
+                  key = (self.path, lineno, name)
+                  if key in self.seen_unused:
+                      return
+                  self.seen_unused.add(key)
+                  suffix = f" ({detail})" if detail else ""
+                  issues.append(f"{self.path}:{lineno}: unused {kind_label} {name}{suffix}")
 
               def _push(self, kind):
                   sc = _Scope(kind, self.cur)
@@ -273,9 +302,13 @@ jobs:
                   self.cur.loads.add(name)
                   if name in self.cur.globals:
                       self.root.imported_unloaded.pop(name, None)
+                      self.root.deferred_reachable.pop(name, None)
+                      self.root.escaped_closures.add(name)
                       return
                   if name in self.cur.bound_names and name not in self.cur.nonlocals:
                       self.cur.imported_unloaded.pop(name, None)
+                      self.cur.deferred_reachable.pop(name, None)
+                      self.cur.escaped_closures.add(name)
                       return
                   sc = self.cur.parent
                   while sc is not None:
@@ -284,11 +317,205 @@ jobs:
                           continue
                       if name in sc.bound_names and name not in sc.globals and name not in sc.nonlocals:
                           sc.imported_unloaded.pop(name, None)
+                          sc.deferred_reachable.pop(name, None)
+                          sc.escaped_closures.add(name)
                           return
                       sc = sc.parent
 
+              def _flush_deferred_reachable(self):
+                  sc = self.cur
+                  while sc is not None:
+                      if sc.deferred_reachable:
+                          for name, lns in list(sc.deferred_reachable.items()):
+                              prods = sc.deferred_loads.get(name, set())
+                              if (None in prods) or bool(prods & sc.escaped_closures):
+                                  cur_lns = sc.imported_unloaded.get(name)
+                                  if cur_lns is not None:
+                                      cur_lns.difference_update(lns)
+                                      if not cur_lns:
+                                          sc.imported_unloaded.pop(name, None)
+                                  sc.deferred_reachable.pop(name, None)
+                      if sc.kind in ("function", "lambda", "genexp"):
+                          break
+                      sc = sc.parent
+
+              def _lookup_genexp_writes(self, name):
+                  sc = self.cur
+                  while sc is not None:
+                      if sc.kind == "class":
+                          sc = sc.parent
+                          continue
+                      if name in sc.bound_names or sc.parent is None:
+                          return list(sc.genexp_writes.get(name, ()))
+                      sc = sc.parent
+                  return []
+
+              def _apply_genexp_writes(self, writes):
+                  for target_sc, tname, lineno in writes:
+                      sc = self.cur
+                      deferred = False
+                      while sc is not None and sc is not target_sc:
+                          if sc.kind in ("function", "lambda", "genexp"):
+                              deferred = True
+                              break
+                          sc = sc.parent
+                      if not deferred and sc is target_sc:
+                          self._record_overwrite(tname, lineno, "overwritten", scope=target_sc)
+
+              def _begin_branch(self):
+                  state = (
+                      {k: set(v) for k, v in self.cur.imported_unloaded.items()},
+                      {k: set(v) for k, v in self.cur.deferred_loads.items()},
+                      {k: set(v) for k, v in self.cur.deferred_reachable.items()},
+                      set(self.cur.escaped_closures),
+                      {k: list(v) for k, v in self.cur.genexp_writes.items()},
+                      self.cur.branch_protected,
+                      self.cur.branch_overwritten,
+                  )
+                  branch_prot = {k: set(v) for k, v in state[5].items()}
+                  for k, vset in state[0].items():
+                      branch_prot.setdefault(k, set()).update(vset)
+                  return state, branch_prot
+
+              def _restore_branch(
+                  self,
+                  state,
+                  branch_prot,
+                  base_imp=None,
+                  base_def=None,
+                  base_dreach=None,
+                  base_esc=None,
+                  base_gw=None,
+                  base_ov=None,
+              ):
+                  saved_imp, saved_def, saved_dreach, saved_esc, saved_gw = (
+                      state[0],
+                      state[1],
+                      state[2],
+                      state[3],
+                      state[4],
+                  )
+                  self.cur.imported_unloaded = {
+                      k: set(v) for k, v in (saved_imp if base_imp is None else base_imp).items()
+                  }
+                  self.cur.deferred_loads = {
+                      k: set(v) for k, v in (saved_def if base_def is None else base_def).items()
+                  }
+                  self.cur.deferred_reachable = {
+                      k: set(v) for k, v in (saved_dreach if base_dreach is None else base_dreach).items()
+                  }
+                  self.cur.escaped_closures = set(saved_esc if base_esc is None else base_esc)
+                  self.cur.genexp_writes = {
+                      k: list(v) for k, v in (saved_gw if base_gw is None else base_gw).items()
+                  }
+                  self.cur.branch_protected = branch_prot
+                  self.cur.branch_overwritten = {} if base_ov is None else dict(base_ov)
+
+              def _capture_branch(self):
+                  return (
+                      {k: set(v) for k, v in self.cur.imported_unloaded.items()},
+                      dict(self.cur.branch_overwritten),
+                      {k: set(v) for k, v in self.cur.deferred_loads.items()},
+                      {k: set(v) for k, v in self.cur.deferred_reachable.items()},
+                      set(self.cur.escaped_closures),
+                      {k: list(v) for k, v in self.cur.genexp_writes.items()},
+                  )
+
+              def _end_branch(self, state, branches):
+                  saved_imp, _saved_def, _saved_dreach, _saved_esc, _saved_gw, prev_prot, prev_ov = state
+                  self.cur.branch_protected = prev_prot
+                  self.cur.branch_overwritten = prev_ov
+                  merged = {}
+                  for k, vset in saved_imp.items():
+                      for v_ln in sorted(vset):
+                          key = (k, v_ln)
+                          if all(key in br_ov for _bi, br_ov, _bd, _bdr, _besc, _bgw in branches):
+                              if v_ln in prev_prot.get(k, set()):
+                                  prev_ov[key] = branches[0][1][key]
+                              else:
+                                  lines = ", ".join(
+                                      str(br_ov[key][0]) for _bi, br_ov, _bd, _bdr, _besc, _bgw in branches
+                                  )
+                                  self.report_unused(
+                                      v_ln,
+                                      k,
+                                      "import",
+                                      f"{branches[0][1][key][1]} in all branches at lines {lines}",
+                                  )
+                          elif all(
+                              (v_ln in bi.get(k, set())) or (key in br_ov)
+                              for bi, br_ov, _bd, _bdr, _besc, _bgw in branches
+                          ):
+                              merged.setdefault(k, set()).add(v_ln)
+                  for br_imp, _br_ov, _bd, _bdr, _besc, _bgw in branches:
+                      for k, vset in br_imp.items():
+                          new_lns = vset - saved_imp.get(k, set())
+                          if new_lns:
+                              merged.setdefault(k, set()).update(new_lns)
+                  merged_def = {}
+                  merged_dreach = {}
+                  merged_esc = set()
+                  common_gw = None
+                  for _bi, _br_ov, br_def, br_dreach, br_esc, br_gw in branches:
+                      for k, vset in br_def.items():
+                          merged_def.setdefault(k, set()).update(vset)
+                      for k, vset in br_dreach.items():
+                          keep = vset & merged.get(k, set())
+                          if keep:
+                              merged_dreach.setdefault(k, set()).update(keep)
+                      merged_esc.update(br_esc)
+                      if common_gw is None:
+                          common_gw = dict(br_gw)
+                      else:
+                          common_gw = {k: v for k, v in common_gw.items() if br_gw.get(k) == v}
+                  self.cur.imported_unloaded = merged
+                  self.cur.deferred_loads = merged_def
+                  self.cur.deferred_reachable = merged_dreach
+                  self.cur.escaped_closures = merged_esc
+                  self.cur.genexp_writes = common_gw or {}
+
+              def _free_loads(self, sc):
+                  free = set()
+                  glob_refs = set(sc.globals)
+                  for name in sc.loads:
+                      if name in sc.globals:
+                          glob_refs.add(name)
+                          continue
+                      if name in sc.bound_names and name not in sc.nonlocals:
+                          continue
+                      free.add(name)
+                  for ch in sc.children:
+                      ch_free, ch_globs = self._free_loads(ch)
+                      glob_refs.update(ch_globs)
+                      for name in ch_free:
+                          if name in sc.globals:
+                              glob_refs.add(name)
+                              continue
+                          if sc.kind != "class" and name in sc.bound_names and name not in sc.nonlocals:
+                              continue
+                          free.add(name)
+                  return free, glob_refs
+
+              def _propagate_deferred_loads(self, sc, producer=None):
+                  free, glob_refs = self._free_loads(sc)
+                  for name in glob_refs:
+                      self.root.deferred_loads.setdefault(name, set()).add(producer)
+                  for name in free:
+                      anc = sc.parent
+                      while anc is not None:
+                          if anc.kind == "class":
+                              anc = anc.parent
+                              continue
+                          if name in anc.globals:
+                              self.root.deferred_loads.setdefault(name, set()).add(producer)
+                              break
+                          if name in anc.bound_names and name not in anc.nonlocals:
+                              anc.deferred_loads.setdefault(name, set()).add(producer)
+                              break
+                          anc = anc.parent
+
               def visit_Module(self, node):
-                  bnames, globs, nonlocs = _collect_scope_bindings(node.body)
+                  bnames, globs, nonlocs = _collect_scope_bindings(node.body, is_function=False)
                   self.root.bound_names.update(bnames)
                   self.root.globals.update(globs)
                   self.root.nonlocals.update(nonlocs)
@@ -296,27 +523,30 @@ jobs:
                       self.visit(stmt)
 
               def visit_FunctionDef(self, node):
-                  self.cur.add_def(node.name, "def", node.lineno)
                   for dec in node.decorator_list:
                       self.visit(dec)
                   self._visit_args_defaults_and_annots(node.args)
                   if node.returns is not None:
                       self.visit(node.returns)
+                  self._record_overwrite(node.name, node.lineno, "overwritten")
+                  self.cur.add_def(node.name, "def", node.lineno)
                   prev = self.cur
-                  self._push("function")
+                  sc = self._push("function")
                   self._register_params(node.args, node.lineno)
-                  bnames, globs, nonlocs = _collect_scope_bindings(node.body)
+                  bnames, globs, nonlocs = _collect_scope_bindings(node.body, is_function=True)
                   self.cur.bound_names.update(bnames)
                   self.cur.globals.update(globs)
                   self.cur.nonlocals.update(nonlocs)
                   for stmt in node.body:
                       self.visit(stmt)
                   self.cur = prev
+                  if node.decorator_list:
+                      self.cur.escaped_closures.add(node.name)
+                  self._propagate_deferred_loads(sc, producer=None if node.decorator_list else node.name)
 
               visit_AsyncFunctionDef = visit_FunctionDef
 
               def visit_ClassDef(self, node):
-                  self.cur.add_def(node.name, "def", node.lineno)
                   for dec in node.decorator_list:
                       self.visit(dec)
                   for base in node.bases:
@@ -328,24 +558,39 @@ jobs:
                   for stmt in node.body:
                       self.visit(stmt)
                   self.cur = prev
+                  self._record_overwrite(node.name, node.lineno, "overwritten")
+                  self.cur.add_def(node.name, "def", node.lineno)
 
               def visit_Lambda(self, node):
                   self._visit_args_defaults_and_annots(node.args)
                   prev = self.cur
-                  self._push("lambda")
+                  sc = self._push("lambda")
                   self._register_params(node.args, node.lineno)
-                  bnames, globs, nonlocs = _collect_scope_bindings([ast.Expr(node.body)])
+                  bnames, globs, nonlocs = _collect_scope_bindings([ast.Expr(node.body)], is_function=False)
                   self.cur.bound_names.update(bnames)
                   self.cur.globals.update(globs)
                   self.cur.nonlocals.update(nonlocs)
                   self.visit(node.body)
                   self.cur = prev
+                  self._propagate_deferred_loads(sc)
 
-              def _visit_comp(self, node, elt_nodes):
+              def _visit_comp(self, node, elt_nodes, kind="comp"):
                   if node.generators:
+                      if kind != "genexp":
+                          self._last_genexp_writes = []
                       self.visit(node.generators[0].iter)
+                      if kind != "genexp":
+                          it = node.generators[0].iter
+                          if isinstance(it, ast.GeneratorExp):
+                              self._apply_genexp_writes(self._last_genexp_writes)
+                              self._last_genexp_writes = []
+                          elif isinstance(it, ast.Name):
+                              self._apply_genexp_writes(self._lookup_genexp_writes(it.id))
+                          self._flush_deferred_reachable()
                   prev = self.cur
-                  self._push("comp")
+                  sc = self._push(kind)
+                  if kind == "genexp":
+                      self._genexp_write_stack.append([])
                   for idx, gen in enumerate(node.generators):
                       if idx > 0:
                           self.visit(gen.iter)
@@ -355,18 +600,21 @@ jobs:
                   for en in elt_nodes:
                       self.visit(en)
                   self.cur = prev
+                  if kind == "genexp":
+                      self._last_genexp_writes = self._genexp_write_stack.pop()
+                      self._propagate_deferred_loads(sc, producer=None)
 
               def visit_ListComp(self, node):
-                  self._visit_comp(node, [node.elt])
+                  self._visit_comp(node, [node.elt], kind="comp")
 
               def visit_SetComp(self, node):
-                  self._visit_comp(node, [node.elt])
+                  self._visit_comp(node, [node.elt], kind="comp")
 
               def visit_GeneratorExp(self, node):
-                  self._visit_comp(node, [node.elt])
+                  self._visit_comp(node, [node.elt], kind="genexp")
 
               def visit_DictComp(self, node):
-                  self._visit_comp(node, [node.key, node.value])
+                  self._visit_comp(node, [node.key, node.value], kind="comp")
 
               def visit_Global(self, node):
                   self.cur.globals.update(node.names)
@@ -374,23 +622,32 @@ jobs:
               def visit_Nonlocal(self, node):
                   self.cur.nonlocals.update(node.names)
 
-              def _record_overwrite(self, name, lineno, reason):
-                  if name in self.cur.imported_unloaded:
-                      imp_ln = self.cur.imported_unloaded.pop(name)
-                      if self.cur.branch_protected.get(name) == imp_ln:
-                          self.cur.branch_overwritten[name] = (imp_ln, lineno, reason)
+              def _record_overwrite(self, name, lineno, reason, scope=None):
+                  sc = scope or self.cur
+                  sc.deferred_reachable.pop(name, None)
+                  sc.genexp_writes.pop(name, None)
+                  imp_lines = sc.imported_unloaded.pop(name, None)
+                  if not imp_lines:
+                      return
+                  prot_lines = sc.branch_protected.get(name, set())
+                  for imp_ln in sorted(imp_lines):
+                      if imp_ln in prot_lines:
+                          sc.branch_overwritten[(name, imp_ln)] = (lineno, reason)
                       else:
-                          issues.append(
-                              f"{self.path}:{imp_ln}: unused import {name} ({reason} at line {lineno})"
-                          )
+                          self.report_unused(imp_ln, name, "import", f"{reason} at line {lineno}")
+
+              def _add_imported(self, name, lineno):
+                  if not name.startswith("_"):
+                      self.cur.imported_unloaded.setdefault(name, set()).add(lineno)
+                      if name in self.cur.deferred_loads:
+                          self.cur.deferred_reachable.setdefault(name, set()).add(lineno)
 
               def visit_Import(self, node):
                   for alias in node.names:
                       name = alias.asname or alias.name.split(".")[0]
                       self._record_overwrite(name, node.lineno, "redefined")
                       self.cur.add_def(name, "import", node.lineno)
-                      if not name.startswith("_"):
-                          self.cur.imported_unloaded[name] = node.lineno
+                      self._add_imported(name, node.lineno)
 
               def visit_ImportFrom(self, node):
                   for alias in node.names:
@@ -398,115 +655,183 @@ jobs:
                           name = alias.asname or alias.name
                           self._record_overwrite(name, node.lineno, "redefined")
                           self.cur.add_def(name, "import", node.lineno)
-                          if not name.startswith("_"):
-                              self.cur.imported_unloaded[name] = node.lineno
+                          self._add_imported(name, node.lineno)
 
               def visit_If(self, node):
                   self.visit(node.test)
-                  saved = dict(self.cur.imported_unloaded)
-                  prev_prot = self.cur.branch_protected
-                  prev_ov = self.cur.branch_overwritten
-                  branch_prot = dict(prev_prot)
-                  branch_prot.update(saved)
-                  self.cur.imported_unloaded = dict(saved)
-                  self.cur.branch_protected = branch_prot
-                  self.cur.branch_overwritten = {}
+                  state, branch_prot = self._begin_branch()
+                  self._restore_branch(state, branch_prot)
                   for stmt in node.body:
                       self.visit(stmt)
-                  body_imp = dict(self.cur.imported_unloaded)
-                  body_ov = dict(self.cur.branch_overwritten)
-                  self.cur.imported_unloaded = dict(saved)
-                  self.cur.branch_protected = branch_prot
-                  self.cur.branch_overwritten = {}
+                  body_br = self._capture_branch()
+                  self._restore_branch(state, branch_prot)
                   for stmt in node.orelse:
                       self.visit(stmt)
-                  else_imp = dict(self.cur.imported_unloaded)
-                  else_ov = dict(self.cur.branch_overwritten)
-                  self.cur.branch_protected = prev_prot
-                  self.cur.branch_overwritten = prev_ov
-                  merged = {}
-                  for k, v in saved.items():
-                      if k in body_ov and k in else_ov:
-                          if prev_prot.get(k) == v:
-                              prev_ov[k] = body_ov[k]
-                          else:
-                              issues.append(
-                                  f"{self.path}:{v}: unused import {k} "
-                                  f"({body_ov[k][2]} in all branches at lines {body_ov[k][1]}, {else_ov[k][1]})"
-                              )
-                      elif (k in body_imp or k in body_ov) and (k in else_imp or k in else_ov):
-                          merged[k] = v
-                  for k, v in body_imp.items():
-                      if saved.get(k) != v:
-                          merged[k] = v
-                  for k, v in else_imp.items():
-                      if saved.get(k) != v and k not in merged:
-                          merged[k] = v
-                  self.cur.imported_unloaded = merged
+                  else_br = self._capture_branch()
+                  self._end_branch(state, [body_br, else_br])
 
               def visit_Try(self, node):
-                  saved = dict(self.cur.imported_unloaded)
-                  prev_prot = self.cur.branch_protected
-                  prev_ov = self.cur.branch_overwritten
-                  branch_prot = dict(prev_prot)
-                  branch_prot.update(saved)
-                  self.cur.imported_unloaded = dict(saved)
-                  self.cur.branch_protected = branch_prot
-                  self.cur.branch_overwritten = {}
+                  state, branch_prot = self._begin_branch()
+                  self._restore_branch(state, branch_prot)
                   for stmt in node.body:
                       self.visit(stmt)
-                  body_imp = dict(self.cur.imported_unloaded)
-                  body_ov = dict(self.cur.branch_overwritten)
-                  handler_paths = []
+                  body_br = self._capture_branch()
+                  handler_branches = []
                   for h in node.handlers:
-                      self.cur.imported_unloaded = dict(saved)
-                      self.cur.branch_protected = branch_prot
-                      self.cur.branch_overwritten = {}
+                      self._restore_branch(state, branch_prot)
                       self.visit(h)
-                      handler_paths.append((dict(self.cur.imported_unloaded), dict(self.cur.branch_overwritten)))
-                  self.cur.imported_unloaded = dict(body_imp)
-                  self.cur.branch_protected = branch_prot
-                  self.cur.branch_overwritten = dict(body_ov)
+                      handler_branches.append(self._capture_branch())
+                  self._restore_branch(
+                      state,
+                      branch_prot,
+                      base_imp=body_br[0],
+                      base_def=body_br[2],
+                      base_dreach=body_br[3],
+                      base_esc=body_br[4],
+                      base_gw=body_br[5],
+                      base_ov=body_br[1],
+                  )
                   for stmt in node.orelse:
                       self.visit(stmt)
-                  normal_imp = dict(self.cur.imported_unloaded)
-                  normal_ov = dict(self.cur.branch_overwritten)
-                  self.cur.branch_protected = prev_prot
-                  self.cur.branch_overwritten = prev_ov
-                  branches = [(normal_imp, normal_ov), *handler_paths]
-                  merged = {}
-                  for k, v in saved.items():
-                      if all(k in br_ov for _br_imp, br_ov in branches):
-                          if prev_prot.get(k) == v:
-                              prev_ov[k] = branches[0][1][k]
-                          else:
-                              lines = ", ".join(str(br_ov[k][1]) for _br_imp, br_ov in branches)
-                              issues.append(
-                                  f"{self.path}:{v}: unused import {k} "
-                                  f"({branches[0][1][k][2]} in all branches at lines {lines})"
-                              )
-                      elif all(k in br_imp or k in br_ov for br_imp, br_ov in branches):
-                          merged[k] = v
-                  for br_imp, _br_ov in branches:
-                      for k, v in br_imp.items():
-                          if saved.get(k) != v and k not in merged:
-                              merged[k] = v
-                  self.cur.imported_unloaded = merged
+                  normal_br = self._capture_branch()
+                  self._end_branch(state, [normal_br, *handler_branches])
                   for stmt in node.finalbody:
                       self.visit(stmt)
 
-              def visit_Assign(self, node):
+              visit_TryStar = visit_Try
+
+              def visit_Match(self, node):
+                  self.visit(node.subject)
+                  state, branch_prot = self._begin_branch()
+                  self._restore_branch(state, branch_prot)
+                  fallthrough = self._capture_branch()
+                  branches = []
+                  has_irrefutable = False
+                  for case in node.cases:
+                      self._restore_branch(
+                          state,
+                          branch_prot,
+                          base_imp=fallthrough[0],
+                          base_def=fallthrough[2],
+                          base_dreach=fallthrough[3],
+                          base_esc=fallthrough[4],
+                          base_gw=fallthrough[5],
+                          base_ov=fallthrough[1],
+                      )
+                      self.visit(case.pattern)
+                      after_guard = None
+                      if case.guard is not None:
+                          self.visit(case.guard)
+                          after_guard = self._capture_branch()
+                      for stmt in case.body:
+                          self.visit(stmt)
+                      branches.append(self._capture_branch())
+                      if case.guard is None:
+                          if _is_irrefutable_pattern(case.pattern):
+                              has_irrefutable = True
+                              break
+                      elif _is_irrefutable_pattern(case.pattern):
+                          fallthrough = after_guard
+                  if not has_irrefutable:
+                      branches.append(fallthrough)
+                  self._end_branch(state, branches)
+
+              def visit_Call(self, node):
+                  self.visit(node.func)
+                  eager = (
+                      isinstance(node.func, ast.Name)
+                      and node.func.id in EAGER_CONSUMERS
+                      and node.func.id not in self.cur.defs
+                  ) or (isinstance(node.func, ast.Attribute) and node.func.attr == "join")
+                  for arg in node.args:
+                      self._last_genexp_writes = []
+                      self.visit(arg)
+                      if eager:
+                          if isinstance(arg, ast.GeneratorExp):
+                              self._apply_genexp_writes(self._last_genexp_writes)
+                              self._last_genexp_writes = []
+                          elif isinstance(arg, ast.Name):
+                              self._apply_genexp_writes(self._lookup_genexp_writes(arg.id))
+                  for kw in node.keywords:
+                      self._last_genexp_writes = []
+                      self.visit(kw.value)
+                      if eager:
+                          if isinstance(kw.value, ast.GeneratorExp):
+                              self._apply_genexp_writes(self._last_genexp_writes)
+                              self._last_genexp_writes = []
+                          elif isinstance(kw.value, ast.Name):
+                              self._apply_genexp_writes(self._lookup_genexp_writes(kw.value.id))
+                  self._flush_deferred_reachable()
+
+              def visit_For(self, node):
+                  self._last_genexp_writes = []
+                  self.visit(node.iter)
+                  if isinstance(node.iter, ast.GeneratorExp):
+                      self._apply_genexp_writes(self._last_genexp_writes)
+                      self._last_genexp_writes = []
+                  elif isinstance(node.iter, ast.Name):
+                      self._apply_genexp_writes(self._lookup_genexp_writes(node.iter.id))
+                  self._flush_deferred_reachable()
+                  self.visit(node.target)
+                  for stmt in node.body:
+                      self.visit(stmt)
+                  for stmt in node.orelse:
+                      self.visit(stmt)
+
+              visit_AsyncFor = visit_For
+
+              def visit_Starred(self, node):
+                  self._last_genexp_writes = []
                   self.visit(node.value)
+                  if isinstance(node.value, ast.GeneratorExp):
+                      self._apply_genexp_writes(self._last_genexp_writes)
+                      self._last_genexp_writes = []
+                  elif isinstance(node.value, ast.Name):
+                      self._apply_genexp_writes(self._lookup_genexp_writes(node.value.id))
+
+              def visit_With(self, node):
+                  for item in node.items:
+                      self.visit(item.context_expr)
+                      self._flush_deferred_reachable()
+                      if item.optional_vars is not None:
+                          self.visit(item.optional_vars)
+                  for stmt in node.body:
+                      self.visit(stmt)
+                  self._flush_deferred_reachable()
+
+              visit_AsyncWith = visit_With
+
+              def visit_Await(self, node):
+                  self.generic_visit(node)
+                  self._flush_deferred_reachable()
+
+              visit_Yield = visit_Await
+              visit_YieldFrom = visit_Await
+
+              def visit_Assign(self, node):
+                  self._last_genexp_writes = []
+                  self.visit(node.value)
+                  gw = list(self._last_genexp_writes) if isinstance(node.value, ast.GeneratorExp) else None
                   for target in node.targets:
                       self.visit(target)
+                  if gw:
+                      for target in node.targets:
+                          if isinstance(target, ast.Name):
+                              self.cur.genexp_writes[target.id] = list(gw)
 
               def visit_AnnAssign(self, node):
+                  gw = None
                   if node.value is not None:
+                      self._last_genexp_writes = []
                       self.visit(node.value)
+                      if isinstance(node.value, ast.GeneratorExp):
+                          gw = list(self._last_genexp_writes)
                   if node.annotation is not None:
                       self.visit(node.annotation)
                   if node.value is not None:
                       self.visit(node.target)
+                      if gw and isinstance(node.target, ast.Name):
+                          self.cur.genexp_writes[node.target.id] = list(gw)
                   elif isinstance(node.target, ast.Name):
                       if node.target.id in ("l", "O", "I"):
                           issues.append(f"{self.path}:{node.lineno}: ambiguous variable name {node.target.id}")
@@ -522,24 +847,38 @@ jobs:
               def visit_NamedExpr(self, node):
                   self.visit(node.value)
                   target_sc = self.cur
-                  while target_sc.kind == "comp" and target_sc.parent is not None:
+                  deferred_genexp = False
+                  while target_sc.kind in ("comp", "genexp") and target_sc.parent is not None:
+                      if target_sc.kind == "genexp":
+                          deferred_genexp = True
                       target_sc = target_sc.parent
                   if isinstance(node.target, ast.Name):
                       if node.target.id in ("l", "O", "I"):
                           issues.append(f"{self.path}:{node.lineno}: ambiguous variable name {node.target.id}")
+                      if not deferred_genexp:
+                          self._record_overwrite(node.target.id, node.lineno, "overwritten", scope=target_sc)
+                      elif self._genexp_write_stack:
+                          self._genexp_write_stack[-1].append((target_sc, node.target.id, node.lineno))
                       target_sc.add_def(node.target.id, "local", node.lineno)
 
               def visit_ExceptHandler(self, node):
                   if node.type is None:
                       issues.append(f"{self.path}:{node.lineno}: bare except")
+                  else:
+                      self.visit(node.type)
                   if node.name:
+                      if node.name in ("l", "O", "I"):
+                          issues.append(f"{self.path}:{node.lineno}: ambiguous variable name {node.name}")
+                      self._record_overwrite(node.name, node.lineno, "overwritten")
                       self.cur.add_def(node.name, "local", node.lineno)
-                  self.generic_visit(node)
+                  for stmt in node.body:
+                      self.visit(stmt)
 
               def visit_MatchAs(self, node):
                   if node.name:
                       if node.name in ("l", "O", "I"):
                           issues.append(f"{self.path}:{node.lineno}: ambiguous variable name {node.name}")
+                      self._record_overwrite(node.name, node.lineno, "overwritten")
                       self.cur.add_def(node.name, "local", node.lineno)
                   self.generic_visit(node)
 
@@ -547,12 +886,14 @@ jobs:
                   if node.name:
                       if node.name in ("l", "O", "I"):
                           issues.append(f"{self.path}:{node.lineno}: ambiguous variable name {node.name}")
+                      self._record_overwrite(node.name, node.lineno, "overwritten")
                       self.cur.add_def(node.name, "local", node.lineno)
 
               def visit_MatchMapping(self, node):
                   if node.rest:
                       if node.rest in ("l", "O", "I"):
                           issues.append(f"{self.path}:{node.lineno}: ambiguous variable name {node.rest}")
+                      self._record_overwrite(node.rest, node.lineno, "overwritten")
                       self.cur.add_def(node.rest, "local", node.lineno)
                   self.generic_visit(node)
 
@@ -593,33 +934,31 @@ jobs:
                           if cur.kind == "class":
                               cur = cur.parent
                               continue
-                          if name in cur.defs and name not in cur.globals and name not in cur.nonlocals:
-                              cur.used.add(name)
+                          if name in cur.bound_names and name not in cur.globals and name not in cur.nonlocals:
+                              if name in cur.defs:
+                                  cur.used.add(name)
                               break
                           cur = cur.parent
                   for name in sc.globals:
                       if name in b.root.defs:
                           b.root.used.add(name)
-                          if sc is not b.root:
-                              b.root.closure_used.add(name)
                   for name in sc.loads:
                       if name in sc.globals:
                           if name in b.root.defs:
                               b.root.used.add(name)
-                              if sc is not b.root:
-                                  b.root.closure_used.add(name)
                           continue
-                      if name in sc.defs and name not in sc.nonlocals:
-                          sc.used.add(name)
+                      if name in sc.bound_names and name not in sc.nonlocals:
+                          if name in sc.defs:
+                              sc.used.add(name)
                           continue
                       cur = sc.parent
                       while cur is not None:
                           if cur.kind == "class":
                               cur = cur.parent
                               continue
-                          if name in cur.defs and name not in cur.globals and name not in cur.nonlocals:
-                              cur.used.add(name)
-                              cur.closure_used.add(name)
+                          if name in cur.bound_names and name not in cur.globals and name not in cur.nonlocals:
+                              if name in cur.defs:
+                                  cur.used.add(name)
                               break
                           cur = cur.parent
                   for ch in sc.children:
@@ -629,21 +968,23 @@ jobs:
                   if sc.kind == "module":
                       for name, (tag, ln) in sc.defs.items():
                           if tag == "import" and not name.startswith("_") and name not in sc.used:
-                              issues.append(f"{p}:{ln}: unused import {name}")
+                              b.report_unused(ln, name, "import")
                   elif sc.kind in ("function", "lambda"):
                       for name, (tag, ln) in sc.defs.items():
                           if name.startswith("_") or name in sc.globals or name in sc.nonlocals:
                               continue
                           if tag == "import" and name not in sc.used:
-                              issues.append(f"{p}:{ln}: unused import {name}")
+                              b.report_unused(ln, name, "import")
                           elif tag == "local" and name not in sc.used:
-                              issues.append(f"{p}:{ln}: unused local {name}")
+                              b.report_unused(ln, name, "local")
                   if sc.kind in ("module", "function", "lambda"):
-                      for name, ln in sc.imported_unloaded.items():
+                      for name, lns in sc.imported_unloaded.items():
                           if name.startswith("_") or name in sc.globals or name in sc.nonlocals:
                               continue
-                          if name in sc.used and name not in sc.closure_used:
-                              issues.append(f"{p}:{ln}: unused import {name}")
+                          reach = sc.deferred_reachable.get(name, set())
+                          for ln in sorted(lns):
+                              if ln not in reach:
+                                  b.report_unused(ln, name, "import")
                   for ch in sc.children:
                       _check_unused(ch)
 

@@ -782,6 +782,80 @@ class CliDispatchUnitTests(unittest.TestCase):
         self.assertNotIn("L1_SEC", r2_4_80k_ml)
         self.assertNotIn("L3_TAIL", r2_4_80k_ml)
 
+        # Round 6 follow-up: scheme-prefixed assignments, escaped bare/quoted values, multiline JSON/YAML, and oversized pending keys.
+        for payload, want in (
+            (b"access_token=Bearer SYNTHETIC_TOKEN_12345\n", "access_token=[REDACTED]"),
+            (b"token: Basic YWJjZGVmZ2hp\n", "token: [REDACTED]"),
+            (b'access_token=Bearer "SYNTHETIC TOKEN" ok\n', "access_token=[REDACTED] ok"),
+            (b"access_token=Bearer\nSYNTHETIC_TOKEN_12345\n", "[REDACTED]"),
+            (b"Authorization:\nBearer SYNTHETIC_TOKEN_12345\n", "[REDACTED]"),
+            (b"password=first\\ PRIVATE_TAIL\n", "password=[REDACTED]"),
+            (b"password=first\\,PRIVATE_TAIL, ok=1\n", "password=[REDACTED]"),
+            (b"password=val, ok=1\n", "password=[REDACTED]"),
+            (b"password=first\\\nPRIVATE_TAIL\n", "[REDACTED]"),
+            (b'password=\\"PRIVATE_HEAD\\"\n', "password=[REDACTED]"),
+            (b'password=\\"PRIVATE HEAD\\" ok\n', "password=[REDACTED] ok"),
+            (b'{\\"password\\":\\"PRIVATE_HEAD\\",\\"ok\\":1}\n', '{\\"password\\":[REDACTED],\\"ok\\":1}'),
+            (b'password=\\"UNCLOSED\nPRIVATE_TAIL\\"\n', "[REDACTED]"),
+            (b'password=\\\\"PRIVATE_HEAD\\\\"\n', "password=[REDACTED]"),
+            (b'{"api_key":\n"PRIVATE_TAIL"}\n', "[REDACTED]"),
+            (b'{"api_key":  \n  \n  "PRIVATE_TAIL"}\n', "[REDACTED]"),
+            (b"password: |\n  SECRET_L1\n  SECRET_L2\n", "[REDACTED]"),
+            (b"api_key=val\nsafe next line\n", "safe next line"),
+            (b'{"api_key": "val", "ok": 1}\nsafe\n', "safe"),
+            # Round 7 follow-up: ]/)/} regression guard, standalone auth, YAML block/comment/anchor/tag, doubled '', glued quotes.
+            (b"password=abc]PRIVATE_TAIL\n", "password=[REDACTED]"),
+            (b"password=abc)PRIVATE_TAIL\n", "password=[REDACTED]"),
+            (b"password=abc}PRIVATE_TAIL\n", "password=[REDACTED]"),
+            (b'{"password":abc}\n', '{"password":[REDACTED]}'),
+            (b"Bearer\nPRIVATE_TAIL\n", "[REDACTED]"),
+            (b"Basic\nPRIVATE_TAIL\n", "[REDACTED]"),
+            (b'Bearer "PRIVATE_HEAD\nPRIVATE_TAIL"\n', "[REDACTED]"),
+            (b'Basic "PRIVATE_HEAD\nPRIVATE_TAIL"\n', "[REDACTED]"),
+            (b'Bearer "PRIVATE_HEAD" ok\n', "Bearer [REDACTED] ok"),
+            (b"a basic error occurred\n", "a basic error occurred"),
+            (b"password: |2-\n  PRIVATE_TAIL\n", "[REDACTED]"),
+            (b"password: >2+\n  PRIVATE_TAIL\n", "[REDACTED]"),
+            (b"password: # note\n  PRIVATE_TAIL\n", "[REDACTED]"),
+            (b"password: &anc\n  PRIVATE_TAIL\n", "[REDACTED]"),
+            (b'password: !!str "PRIVATE_TAIL"\n', "password: [REDACTED]"),
+            (b"password: 'abc''PRIVATE_TAIL'\n", "password: [REDACTED]"),
+            (b"password: 'abc''PRIVATE_TAIL\nMORE\n", "[REDACTED]"),
+            (b'password="abc""PRIVATE_TAIL"\n', "password=[REDACTED]"),
+            (b'password="abc"PRIVATE_TAIL\n', "password=[REDACTED]"),
+            (b"api_key='' ok\n", "api_key=[REDACTED] ok"),
+            # Round 8 follow-up: fail-closed single-regex overlap cases.
+            (b"Bearer token: PRIVATE_TAIL\n", "Bearer token: [REDACTED]"),
+            (b"Bearer value: PRIVATE_TAIL\n", "Bearer [REDACTED]"),
+            (b"Bearer Bearer PRIVATE_TAIL\n", "Bearer [REDACTED]"),
+            (b"Basic YTpi\n", "Basic [REDACTED]"),
+            (b"basic YTpi\n", "basic [REDACTED]"),
+            (b"Basic ajpq\n", "Basic [REDACTED]"),
+            (b"a basic error: something happened\n", "a basic error: something happened"),
+            (b"password=abc}}PRIVATE_TAIL\n", "password=[REDACTED]"),
+            (b"password=}PRIVATE_TAIL\n", "password=[REDACTED]"),
+            (b'{"a":{"password":abc}}\n', '{"a":{"password":[REDACTED]}}'),
+            (b"password: 'abc\\'' PRIVATE_TAIL'\n", "password: [REDACTED]"),
+            (b"password: 'abc\\'' PRIVATE_TAIL\nMORE_TAIL'\n", "[REDACTED]"),
+            (b'password=\\"abc\\"PRIVATE_TAIL\n', "password=[REDACTED]"),
+            (b'password=\\"abc\\"PRIVATE_TAIL\nMORE\n', "[REDACTED]"),
+            # Round 9 follow-up: unified prefix loop, bare ,/; fail-closed, short Basic base64 vs prose.
+            (b"Authorization: Bearer token= PRIVATE_TAIL\n", "Authorization: [REDACTED]"),
+            (b"Authorization: Bearer Bearer PRIVATE_TAIL\n", "Authorization: [REDACTED]"),
+            (b"password: !!str Bearer PRIVATE_TAIL\n", "password: [REDACTED]"),
+            (b"password: &anc !!str Bearer\nPRIVATE_TAIL\n", "[REDACTED]"),
+            (b"basic ajpq\n", "basic [REDACTED]"),
+            (b"bAsIc ajpq\n", "bAsIc [REDACTED]"),
+            (b"Basic a:b\n", "Basic [REDACTED]"),
+            (b"Basic error occurred\n", "Basic error occurred"),
+            (b"a basic question remains\n", "a basic question remains"),
+            (b"a basic error: password=SECRET\n", "a basic error: password=[REDACTED]"),
+            (b"password: abc,PRIVATE_TAIL\n", "password: [REDACTED]"),
+            (b"password: abc, PRIVATE_TAIL\n", "password: [REDACTED]"),
+            (b"password=abc;PRIVATE_TAIL\n", "password=[REDACTED]"),
+        ):
+            self.assertEqual(cd._tail_summary_fd(io.BytesIO(payload)), want, f"payload={payload!r}")
+
         # Output exceeding MAX_TAIL_SCAN_BYTES (1 MiB) returns oversized-output placeholder.
         over_1mb = b"safe\n" * (cd.MAX_TAIL_SCAN_BYTES // 4 + 10)
         self.assertEqual(cd._tail_summary_fd(io.BytesIO(over_1mb)), "<redacted-oversized-output>")
@@ -789,6 +863,31 @@ class CliDispatchUnitTests(unittest.TestCase):
             cd._tail_summary_fd(io.BytesIO(b'api_key="' + (b"A" * 70000) + b'\nL3_TAIL"\n')),
             "<redacted-oversized-line>",
         )
+        self.assertEqual(
+            cd._tail_summary_fd(io.BytesIO((b"x" * 70000) + b" api_key:\nPRIVATE_TAIL\n")),
+            "<redacted-oversized-line>",
+        )
+
+    def test_redact_secrets_linear_time(self):
+        # Ensure single combined trigger regex scales linearly on repeated assignments and long tokens.
+        s500 = "token=x " * 500
+        s2000 = "token=x " * 2000
+        t0 = time.monotonic()
+        r500 = cd._redact_secrets(s500)
+        dt500 = time.monotonic() - t0
+        t0 = time.monotonic()
+        r2000 = cd._redact_secrets(s2000)
+        dt2000 = time.monotonic() - t0
+        self.assertEqual(r500, "token=[REDACTED] " * 500)
+        self.assertEqual(r2000, "token=[REDACTED] " * 2000)
+        self.assertLess(dt2000, 0.1, f"n=2000 took {dt2000:.4f}s")
+        self.assertLess(dt2000, max(dt500 * 10.0, 0.02), f"non-linear scaling: dt500={dt500:.4f}s dt2000={dt2000:.4f}s")
+
+        long_basic = "basic " + ("a" * 20000)
+        t0 = time.monotonic()
+        self.assertEqual(cd._redact_secrets(long_basic), "basic [REDACTED]")
+        dt_basic = time.monotonic() - t0
+        self.assertLess(dt_basic, 0.1, f"long basic took {dt_basic:.4f}s")
 
     # --- validate_prompt ---------------------------------------------------
 

@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by ADR-0026
 date: 2026-11-20
 supersedes: 0001
 ---
@@ -60,3 +60,4 @@ Chosen option: **"Retired, hooks kept as historical compatibility."**
 * Supersedes: [0001](0001-restore-xixi-as-active-agent.md)
 * Historical interface: `hooks/xixi/CONTRACT.md`
 * Boundary: `AGENTS.md` "`_xixi` Write boundary (historical)"
+* Superseded by: [0026](0026-remove-retired-xixi-e2e-runner-and-approvals.md) (hooks removed from repo and host configs; retirement stands)

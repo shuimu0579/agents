@@ -734,13 +734,13 @@ INLINE_CODE_RE = re.compile(r"\x60([^\x60]+)\x60")
 CONFLICT_RE = re.compile(r"^(<{7,}|={7,}|>{7,})(?:\s|$)", re.MULTILINE)
 WRAPPER_REF_RE = re.compile(r"agent-cli\.sh")
 PROSE_WRAPPER_RE = re.compile(
-    r"(?:^|[\s;&|])"
+    r"(?:^|[ \t;&|])"
     r"(?:"
-    r"command\s+(?:(?:-[pvV]+|--)\s+){0,4}|"
-    r"exec\s+(?:(?:-[cl]+|--|-a\s+\S+)\s+){0,4}|"
-    r"(?:\S*/)?env\s+(?:(?:-[i0]|--ignore-environment|-u\S+|--unset=\S+|--|(?:-u|--unset)\s+\S+|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+){0,6}"
+    r"command[ \t]+(?:(?:-[pvV]+|--)[ \t]+){0,4}|"
+    r"exec[ \t]+(?:(?:-[cl]+|--|-a[ \t]+[^\s;&|]+)[ \t]+){0,4}|"
+    r"(?:[^\s;&|]*/)?env[ \t]+(?:(?:-[i0]|--ignore-environment|-u[^\s;&|]+|--unset=[^\s;&|]+|--|(?:-u|--unset)[ \t]+[^\s;&|]+|[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]*)[ \t]+){0,6}"
     r")?"
-    r"(?:(?:/usr)?/bin/)?(?:bash|sh)\s+(?:(?:-[a-zA-Z]+|--|\+[a-zA-Z]+|[-+][oO]\s+\S+)\s+){0,4}\S*agent-cli\.sh"
+    r"(?:(?:/usr)?/bin/)?(?:bash|sh)[ \t]+(?:(?:-[a-zA-Z]+|--|\+[a-zA-Z]+|[-+][oO][ \t]+[^\s;&|]+)[ \t]+){0,4}[^\s;&|]*agent-cli\.sh"
 )
 EXEC_FENCE_LANGS = frozenset({"", "bash", "sh", "shell", "zsh", "console"})
 SHELL_SEPS = frozenset({";", "&&", "||", "|", "&"})
@@ -817,22 +817,13 @@ def _strip_unquoted_comment(line):
     return line
 
 
-def _is_line_continuation(raw_line):
-    uncommented = _strip_unquoted_comment(raw_line)
-    if len(uncommented) != len(raw_line):
-        return False
-    n_bs = len(raw_line) - len(raw_line.rstrip("\\"))
-    return (n_bs % 2) == 1
-
-
-def _extract_heredocs(line, arith_stack):
-    heredocs = []
+def _after_first_shell_sep(tail):
     quote = None
     esc = False
     i = 0
-    n = len(line)
+    n = len(tail)
     while i < n:
-        ch = line[i]
+        ch = tail[i]
         if esc:
             esc = False
             i += 1
@@ -850,34 +841,141 @@ def _extract_heredocs(line, arith_stack):
             quote = ch
             i += 1
             continue
-        if arith_stack:
+        if ch == "#" and (i == 0 or tail[i - 1] in " \t;&|()"):
+            return ""
+        if ch == ";":
+            if i + 1 < n and tail[i + 1] == ";":
+                return tail[i + 2 :]
+            return tail[i + 1 :]
+        if ch == "|":
+            if i > 0 and tail[i - 1] == ">":
+                i += 1
+                continue
+            if i + 1 < n and tail[i + 1] in ("|", "&"):
+                return tail[i + 2 :]
+            return tail[i + 1 :]
+        if ch == "&":
+            if (i > 0 and tail[i - 1] in "<>") or (i + 1 < n and tail[i + 1] == ">"):
+                i += 1
+                continue
+            if i + 1 < n and tail[i + 1] == "&":
+                return tail[i + 2 :]
+            return tail[i + 1 :]
+        i += 1
+    return ""
+
+
+def _is_line_continuation(raw_line, in_single_quote=False):
+    if in_single_quote:
+        return False
+    uncommented = _strip_unquoted_comment(raw_line)
+    if len(uncommented) != len(raw_line):
+        return False
+    n_bs = len(raw_line) - len(raw_line.rstrip("\\"))
+    return (n_bs % 2) == 1
+
+
+def _extract_heredocs(line, shell_stack):
+    heredocs = []
+    started_in_data = bool(shell_stack) and shell_stack[-1][0] in ("sq", "dq", "arith")
+    resume_cmd_idx = None
+    esc = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        top = shell_stack[-1][0] if shell_stack else None
+        if started_in_data and resume_cmd_idx is None and top not in ("sq", "dq", "arith"):
+            resume_cmd_idx = i
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if top == "sq":
+            if ch == "'":
+                shell_stack.pop()
+            i += 1
+            continue
+        if ch == "\\":
+            esc = True
+            i += 1
+            continue
+        if top == "dq":
+            if ch == '"':
+                shell_stack.pop()
+                i += 1
+                continue
             if line[i : i + 3] == "\x24((":
-                arith_stack.append(0)
+                shell_stack.append(["arith", 0])
+                i += 3
+                continue
+            if line[i : i + 2] == "\x24(":
+                shell_stack.append(["cmdsub", 0])
+                i += 2
+                continue
+            i += 1
+            continue
+        if top == "arith":
+            if ch == "'":
+                shell_stack.append(["sq"])
+                i += 1
+                continue
+            if ch == '"':
+                shell_stack.append(["dq"])
+                i += 1
+                continue
+            if line[i : i + 3] == "\x24((":
+                shell_stack.append(["arith", 0])
                 i += 3
                 continue
             if ch == "(":
-                arith_stack[-1] += 1
+                shell_stack[-1][1] += 1
                 i += 1
                 continue
             if ch == ")":
-                if arith_stack[-1] > 0:
-                    arith_stack[-1] -= 1
+                if shell_stack[-1][1] > 0:
+                    shell_stack[-1][1] -= 1
                     i += 1
                     continue
                 if i + 1 < n and line[i + 1] == ")":
-                    arith_stack.pop()
+                    shell_stack.pop()
                     i += 2
                     continue
             i += 1
             continue
+        if ch == "'":
+            shell_stack.append(["sq"])
+            i += 1
+            continue
+        if ch == '"':
+            shell_stack.append(["dq"])
+            i += 1
+            continue
+        if top == "cmdsub":
+            if ch == ")":
+                if shell_stack[-1][1] > 0:
+                    shell_stack[-1][1] -= 1
+                    i += 1
+                    continue
+                shell_stack.pop()
+                i += 1
+                continue
+            if ch == "(" and line[i : i + 2] != "((":
+                shell_stack[-1][1] += 1
+                i += 1
+                continue
         if ch == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
             break
         if line[i : i + 3] == "\x24((":
-            arith_stack.append(0)
+            shell_stack.append(["arith", 0])
             i += 3
             continue
+        if line[i : i + 2] == "\x24(":
+            shell_stack.append(["cmdsub", 0])
+            i += 2
+            continue
         if line[i : i + 2] == "((" and (i == 0 or line[i - 1] in " \t;&|()"):
-            arith_stack.append(0)
+            shell_stack.append(["arith", 0])
             i += 2
             continue
         if ch == "<" and i + 1 < n and line[i + 1] == "<":
@@ -893,19 +991,27 @@ def _extract_heredocs(line, arith_stack):
                 i += 1
             buf = []
             has_delim = False
+            quoted_delim = False
             while i < n and line[i] not in " \t;&|()<>":
                 c = line[i]
                 if c in ("'", '"'):
                     has_delim = True
+                    quoted_delim = True
                     q = c
                     i += 1
-                    while i < n and line[i] != q:
+                    while i < n:
+                        if q == '"' and line[i] == "\\" and i + 1 < n and line[i + 1] in ('"', "\\", "$", "\x60"):
+                            buf.append(line[i + 1])
+                            i += 2
+                            continue
+                        if line[i] == q:
+                            i += 1
+                            break
                         buf.append(line[i])
-                        i += 1
-                    if i < n and line[i] == q:
                         i += 1
                 elif c == "\\" and i + 1 < n:
                     has_delim = True
+                    quoted_delim = True
                     buf.append(line[i + 1])
                     i += 2
                 else:
@@ -913,10 +1019,10 @@ def _extract_heredocs(line, arith_stack):
                     buf.append(c)
                     i += 1
             if has_delim:
-                heredocs.append(("".join(buf), strip_tab))
+                heredocs.append(("".join(buf), strip_tab, quoted_delim))
             continue
         i += 1
-    return heredocs
+    return heredocs, resume_cmd_idx
 
 
 def _extract_prose_slices(non_code):
@@ -1159,25 +1265,46 @@ for role, (expected_mode, _chain) in sorted(routes.items()):
     fence_exec = False
     in_html_comment = False
     heredoc_queue = []
-    arith_stack = []
+    shell_stack = []
+    hd_cont = ""
     cont_buf = ""
     cont_start = 0
 
     def _flush_logical(lno, logical):
-        global has_expected_call
+        global has_expected_call, hd_cont
         if heredoc_queue:
-            delim, strip_tab = heredoc_queue[0]
+            delim, strip_tab, quoted_delim = heredoc_queue[0]
+            if not quoted_delim:
+                n_bs = len(logical) - len(logical.rstrip("\\"))
+                if (n_bs % 2) == 1:
+                    hd_cont += logical[:-1]
+                    return
+                logical = hd_cont + logical
+                hd_cont = ""
             chk = logical.lstrip("\t") if strip_tab else logical
             if chk == delim:
                 heredoc_queue.pop(0)
+                hd_cont = ""
             return
-        heredoc_queue.extend(_extract_heredocs(logical, arith_stack))
-        cmd_logical = _strip_unquoted_comment(logical)
-        cm = canonical_re.match(cmd_logical)
-        if cm:
-            prompt_body = cm.group(1)
-            if prompt_body.strip() and not prompt_body.lstrip().startswith(("-", "/")):
-                has_expected_call = True
+        started_in_shell = bool(shell_stack)
+        started_in_data = started_in_shell and shell_stack[-1][0] in ("sq", "dq", "arith")
+        hds, resume_idx = _extract_heredocs(logical, shell_stack)
+        heredoc_queue.extend(hds)
+        if started_in_data:
+            if resume_idx is None:
+                return
+            cmd_logical = _after_first_shell_sep(_strip_unquoted_comment(logical[resume_idx:]))
+            if not cmd_logical.strip():
+                return
+        else:
+            cmd_logical = logical if started_in_shell else _strip_unquoted_comment(logical)
+        ends_in_data = bool(shell_stack) and shell_stack[-1][0] in ("sq", "dq", "arith")
+        if not ends_in_data:
+            cm = canonical_re.match(cmd_logical)
+            if cm:
+                prompt_body = cm.group(1)
+                if prompt_body.strip() and not prompt_body.lstrip().startswith(("-", "/")):
+                    has_expected_call = True
         if cmd_logical.strip() and WRAPPER_REF_RE.search(cmd_logical):
             _check_wrapper_command(f"{role}.md:{lno}", cmd_logical, role, errors)
 
@@ -1196,7 +1323,8 @@ for role, (expected_mode, _chain) in sorted(routes.items()):
                     lang = info.strip().split()[0].lower() if info.strip() else ""
                     fence_exec = (lang in EXEC_FENCE_LANGS) and (not in_html_comment)
                     heredoc_queue = []
-                    arith_stack = []
+                    shell_stack = []
+                    hd_cont = ""
                     cont_buf = ""
                     continue
             # Scan inline backtick spans and unbackticked invocation prose outside fences.
@@ -1217,14 +1345,16 @@ for role, (expected_mode, _chain) in sorted(routes.items()):
                 fence_char = None
                 fence_len = 0
                 heredoc_queue = []
-                arith_stack = []
+                shell_stack = []
+                hd_cont = ""
                 continue
             if not fence_exec:
                 continue
             if heredoc_queue:
                 _flush_logical(lineno, raw_line)
                 continue
-            if _is_line_continuation(raw_line):
+            in_sq = bool(shell_stack) and shell_stack[-1][0] == "sq"
+            if _is_line_continuation(raw_line, in_single_quote=in_sq):
                 if not cont_buf:
                     cont_start = lineno
                 cont_buf += raw_line[:-1]

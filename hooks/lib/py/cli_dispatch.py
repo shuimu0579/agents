@@ -14,6 +14,7 @@ Modes:
       route (single or multi-attempt) with anonymous fds, snapshot clean workspace
       before final pin check, and emit redacted failure tail summaries.
 """
+import base64
 import hashlib
 import json
 import math
@@ -62,18 +63,25 @@ SPAWN_ERROR_SENTINEL = -1
 TIMEOUT_RC = 124
 PERMANENT_EXIT_CODES = frozenset({2, 126, 127})
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-SECRET_ASSIGN_SCAN_RE = re.compile(
-    r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
-    r"refresh[_-]?token|private[_-]?key|token|secret|password)[\"']?\s*[:=]\s*)"
-    r"(?:"
-    r"(?P<closed>\"(?:\\.|[^\"\\\n\r\x0b\x0c])*\"|'(?:\\.|[^'\\\n\r\x0b\x0c])*')"
-    r"|(?P<unclosed>\"(?:\\.|[^\"\\\n\r\x0b\x0c])*(?:\\)?$|'(?:\\.|[^'\\\n\r\x0b\x0c])*(?:\\)?$)"
-    r"|(?P<bare>[^\s,'\";}]+)"
-    r")"
+SECRET_KEY_PREFIX_RE = re.compile(
+    r"(?i)(?:\\?[\"'])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
+    r"refresh[_-]?token|private[_-]?key|authorization|token|secret|password)(?:\\?[\"'])?[ \t]*[:=][ \t]*"
 )
+SECRET_TRIGGER_RE = re.compile(
+    r"(?i)"
+    r"(?P<assign>(?:\\?[\"'])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
+    r"refresh[_-]?token|private[_-]?key|authorization|token|secret|password)(?:\\?[\"'])?[ \t]*[:=][ \t]*)"
+    r"|"
+    r"(?P<bearer>(?<![A-Za-z0-9_.-])bearer(?=[ \t]|$)[ \t]*)"
+    r"|"
+    r"(?P<basic>(?<![A-Za-z0-9_.-])basic(?=[ \t]|$)[ \t]*)"
+)
+CLEAN_BARE_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]+")
+AUTH_SCHEME_RE = re.compile(r"(?i)(?:bearer|basic|digest|token)(?=[ \t]|$)")
+YAML_TAG_ANCHOR_RE = re.compile(r"(?:&[^\s#]+|![^\s#]*)[ \t]*")
+YAML_BLOCK_SCALAR_RE = re.compile(r"[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#.*)?$")
+PENDING_COMMENT_RE = re.compile(r"#.*$")
 SECRET_PATTERNS = (
-    re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,;\"']+"),
-    re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
     re.compile(
         r"\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{10,}|"
         r"gh[pousr]_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}|"
@@ -82,7 +90,7 @@ SECRET_PATTERNS = (
 )
 SECRET_FULL_LINE_RE = re.compile(
     r"(?i)^[ \t]*([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
-    r"refresh[_-]?token|private[_-]?key|token|secret|password)[\"']?\s*[:=]\s*)"
+    r"refresh[_-]?token|private[_-]?key|authorization|token|secret|password)[\"']?[ \t]*[:=][ \t]*)"
     r"(?:\"(?:\\.|[^\"\\\n\r\x0b\x0c])*\"|'(?:\\.|[^'\\\n\r\x0b\x0c])*')[ \t]*$"
 )
 GIT_ALLOWED_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "LOGNAME")
@@ -925,23 +933,246 @@ def _copy_fd_to_stdout(out_f):
         return False
 
 
+def _is_quoted_value_boundary(cleaned, j, n):
+    if j >= n or cleaned[j] in " \t,;":
+        return True
+    if cleaned[j] == "}":
+        k = j
+        while k < n and cleaned[k] == "}":
+            k += 1
+        return k >= n or cleaned[k] in " \t,;"
+    return False
+
+
+def _is_bare_value_boundary(cleaned, j, n):
+    if j >= n or cleaned[j] in " \t":
+        return True
+    if cleaned[j] == "}":
+        k = j
+        while k < n and cleaned[k] == "}":
+            k += 1
+        return k >= n or cleaned[k] in " \t,;"
+    return False
+
+
+def _is_plausible_basic_token(raw_tok):
+    tok = raw_tok.rstrip("}")
+    if not tok:
+        return False
+    if ":" in tok and not tok.endswith(":"):
+        return True
+    head_m = CLEAN_BARE_TOKEN_RE.match(tok)
+    head = head_m.group(0) if head_m else tok
+    if len(head) >= 24:
+        return True
+    if (
+        any(ch in "0123456789+/=_-" for ch in head)
+        or sum(1 for ch in head if "A" <= ch <= "Z") >= 2
+        or any("A" <= ch <= "Z" for ch in head[1:])
+    ):
+        return True
+    if len(head) >= 3 and len(head) % 4 in (0, 2, 3):
+        padded = head + ("=" * (-len(head) % 4))
+        try:
+            dec = base64.b64decode(padded, validate=True)
+        except Exception:
+            return False
+        return b":" in dec and all(0x20 <= b <= 0x7E for b in dec)
+    return False
+
+
+def _scan_clean_dquote(cleaned, vstart, n):
+    j = vstart + 1
+    while j < n:
+        ch = cleaned[j]
+        if ch == "\\":
+            if j + 1 >= n:
+                return n, False
+            j += 2
+            continue
+        if ch == '"':
+            end = j + 1
+            if _is_quoted_value_boundary(cleaned, end, n):
+                return end, True
+            return n, False
+        j += 1
+    return n, False
+
+
+def _scan_clean_squote(cleaned, vstart, n):
+    if cleaned[vstart : vstart + 2] == "''":
+        end = vstart + 2
+        if _is_quoted_value_boundary(cleaned, end, n):
+            return end, True
+        return n, False
+    j = vstart + 1
+    while j < n:
+        ch = cleaned[j]
+        if ch == "\\":
+            return n, False
+        if ch == "'":
+            if j + 1 < n and cleaned[j + 1] == "'":
+                return n, False
+            end = j + 1
+            if _is_quoted_value_boundary(cleaned, end, n):
+                return end, True
+            return n, False
+        j += 1
+    return n, False
+
+
+def _scan_clean_escaped_quote(cleaned, vstart, n):
+    q = cleaned[vstart + 1]
+    j = vstart + 2
+    while j < n:
+        ch = cleaned[j]
+        if ch == "\\":
+            bs = 0
+            while j + bs < n and cleaned[j + bs] == "\\":
+                bs += 1
+            if j + bs == n:
+                return n, False
+            if cleaned[j + bs] == q:
+                if bs == 1 and _is_quoted_value_boundary(cleaned, j + 2, n):
+                    return j + 2, True
+                return n, False
+            j += bs + 1
+            continue
+        if ch == q:
+            return n, False
+        j += 1
+    return n, False
+
+
 def _redact_line_with_state(text):
     cleaned = ANSI_ESCAPE_RE.sub("", text)
-    opened_unclosed = False
+    out = []
+    pos = 0
+    n = len(cleaned)
+    latch = False
 
-    def _repl(m):
-        nonlocal opened_unclosed
-        if m.group("unclosed") is not None:
-            opened_unclosed = True
-        return m.group(1) + "[REDACTED]"
+    while pos < n:
+        m = SECRET_TRIGGER_RE.search(cleaned, pos)
+        if m is None:
+            break
+        is_assign = m.group("assign") is not None
+        vstart = m.end()
 
-    cleaned = SECRET_ASSIGN_SCAN_RE.sub(_repl, cleaned)
+        if m.group("basic") is not None:
+            if (
+                vstart < n
+                and not PENDING_COMMENT_RE.match(cleaned, vstart)
+                and cleaned[vstart] not in ('"', "'")
+                and cleaned[vstart : vstart + 2] not in ('\\"', "\\'")
+                and SECRET_KEY_PREFIX_RE.match(cleaned, vstart) is None
+                and AUTH_SCHEME_RE.match(cleaned, vstart) is None
+            ):
+                tok_end = vstart
+                while tok_end < n and cleaned[tok_end] not in " \t":
+                    tok_end += 1
+                if not _is_plausible_basic_token(cleaned[vstart:tok_end]):
+                    out.append(cleaned[pos : m.end()])
+                    pos = m.end()
+                    continue
+
+        out.append(cleaned[pos : m.end()])
+
+        pending_abort = False
+        while vstart < n:
+            km2 = SECRET_KEY_PREFIX_RE.match(cleaned, vstart)
+            if km2 is not None:
+                if not is_assign:
+                    out.append(cleaned[vstart : km2.end()])
+                    is_assign = True
+                vstart = km2.end()
+                continue
+            sm = AUTH_SCHEME_RE.match(cleaned, vstart)
+            if sm is not None:
+                after_scheme = sm.end()
+                while after_scheme < n and cleaned[after_scheme] in " \t":
+                    after_scheme += 1
+                if after_scheme >= n or PENDING_COMMENT_RE.match(cleaned, after_scheme):
+                    out.append("[REDACTED]")
+                    latch = True
+                    pos = n
+                    pending_abort = True
+                    break
+                vstart = after_scheme
+                continue
+            if is_assign:
+                tm = YAML_TAG_ANCHOR_RE.match(cleaned, vstart)
+                if tm is not None:
+                    vstart = tm.end()
+                    continue
+            break
+        if pending_abort:
+            break
+
+        if (
+            vstart >= n
+            or PENDING_COMMENT_RE.match(cleaned, vstart)
+            or YAML_BLOCK_SCALAR_RE.match(cleaned, vstart)
+        ):
+            out.append("[REDACTED]")
+            latch = True
+            pos = n
+            break
+
+        if cleaned[vstart] == '"':
+            end, ok = _scan_clean_dquote(cleaned, vstart, n)
+            out.append("[REDACTED]")
+            if not ok:
+                latch = True
+                pos = n
+                break
+            pos = end
+            continue
+
+        if cleaned[vstart] == "'":
+            end, ok = _scan_clean_squote(cleaned, vstart, n)
+            out.append("[REDACTED]")
+            if not ok:
+                latch = True
+                pos = n
+                break
+            pos = end
+            continue
+
+        if cleaned[vstart : vstart + 2] in ('\\"', "\\'"):
+            end, ok = _scan_clean_escaped_quote(cleaned, vstart, n)
+            out.append("[REDACTED]")
+            if not ok:
+                latch = True
+                pos = n
+                break
+            pos = end
+            continue
+
+        if cleaned[vstart] == "}" and _is_bare_value_boundary(cleaned, vstart, n):
+            out.append("[REDACTED]")
+            pos = vstart
+            continue
+
+        bm = CLEAN_BARE_TOKEN_RE.match(cleaned, vstart)
+        if bm is not None and _is_bare_value_boundary(cleaned, bm.end(), n):
+            out.append("[REDACTED]")
+            pos = bm.end()
+            continue
+
+        out.append("[REDACTED]")
+        latch = True
+        pos = n
+        break
+
+    if pos < n:
+        out.append(cleaned[pos:])
+    result = "".join(out)
     for pat in SECRET_PATTERNS:
         if pat.groups >= 1:
-            cleaned = pat.sub(r"\1[REDACTED]", cleaned)
+            result = pat.sub(r"\1[REDACTED]", result)
         else:
-            cleaned = pat.sub("[REDACTED]", cleaned)
-    return cleaned, opened_unclosed
+            result = pat.sub("[REDACTED]", result)
+    return result, latch
 
 
 def _redact_secrets(text):
@@ -966,26 +1197,26 @@ def _tail_summary_fd(out_f):
     if len(data) > MAX_TAIL_SCAN_BYTES:
         return "<redacted-oversized-output>"
     raw_lines = re.split(rb"\r\n|\r|\n|\x0b|\x0c", data)
-    in_secret_quote = False
+    redact_rest = False
     last_non_empty = ""
     for raw_line in raw_lines:
         if len(raw_line) > 65536:
-            # Fail closed immediately if an oversized line may carry an unclosed secret quote.
-            if in_secret_quote or b'"' in raw_line or b"'" in raw_line:
+            # Fail closed immediately if an oversized line may start or continue a secret value.
+            if redact_rest or any(ch in raw_line for ch in (b'"', b"'", b":", b"=", b"\\")):
                 return "<redacted-oversized-line>"
             last_non_empty = "<redacted-oversized-line>"
             continue
         line = ANSI_ESCAPE_RE.sub("", raw_line.decode("utf-8", errors="replace"))
         if not line.strip():
             continue
-        if in_secret_quote:
-            # Monotonic fail-closed latch: never clear quote state or emit unredacted suffixes.
+        if redact_rest:
+            # Monotonic fail-closed latch: never clear redaction state or emit unredacted suffixes.
             fm = SECRET_FULL_LINE_RE.match(line)
             last_non_empty = (fm.group(1) + "[REDACTED]") if fm else "[REDACTED]"
             continue
         cleaned, opened_unclosed = _redact_line_with_state(line)
         if opened_unclosed:
-            in_secret_quote = True
+            redact_rest = True
         if cleaned.strip():
             last_non_empty = cleaned
     if not last_non_empty:
