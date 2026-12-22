@@ -2,11 +2,13 @@
 # sync-codex-mirror.sh — regenerate ~/.codex/agents/*.toml from this repo's agent .md files.
 #
 # Reuses shared strict contract validation (hooks/lib/py/policy.py) with APFS
-# case-collision rejection, strict YAML frontmatter parsing, TOML round-trip
-# verification via tomllib (Python 3.11+), exact physical-line v2 ownership header
-# and legacy v1 baseline note recognition (C07, C08), dir_fd + flock + O_NOFOLLOW/
-# O_NONBLOCK preflight & revalidation, mode preservation (0600/0644), and a unified
-# transactional rollback covering both writes and orphan pruning.
+# case-collision rejection, strict YAML frontmatter parsing, Codex-native
+# `sandbox_mode = "read-only"` emission for review_only/review_cli roles (F27),
+# TOML round-trip verification via tomllib (Python 3.11+), exact physical-line
+# v2 ownership header and legacy v1 baseline note recognition (C07, C08), dir_fd
+# + flock + O_NOFOLLOW/O_NONBLOCK preflight & revalidation, mode preservation
+# (0600/0644), and a unified transactional rollback covering both writes and
+# orphan pruning.
 #
 # Usage:
 #   bash scripts/sync-codex-mirror.sh          # regenerate stale mirrors, prune managed orphans
@@ -82,6 +84,7 @@ V1_LEGACY_CODEX_NOTE = (
 MAX_FILE_BYTES = 1024 * 1024
 ROLE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 EXPECTED_KEYS = {"name", "description", "developer_instructions"}
+READONLY_FLAGS = frozenset({"review_only", "review_cli"})
 
 
 def die(msg, code=2):
@@ -97,7 +100,7 @@ def has_invalid_toml_ctrl(text):
     return False
 
 
-def load_contract_names(fleet_root, contract_path):
+def load_contract_roles(fleet_root, contract_path):
     py_dir = os.path.join(fleet_root, "hooks", "lib", "py")
     if py_dir not in sys.path:
         sys.path.insert(0, py_dir)
@@ -111,19 +114,19 @@ def load_contract_names(fleet_root, contract_path):
     except PolicyError as exc:
         die(f"invalid fleet contract ({exc.rule}): {exc.message}")
 
-    names = []
+    roles = []
     seen_cf = set()
-    for name in contract.keys():
+    for name, row in contract.items():
         if not ROLE_NAME_RE.match(name):
             die(f"invalid agent name in contract: {name!r}")
         ncf = name.casefold()
         if ncf in seen_cf:
             die(f"duplicate or case-colliding agent name in contract: {name!r}")
         seen_cf.add(ncf)
-        names.append(name)
-    if not names:
+        roles.append((name, row["flag"]))
+    if not roles:
         die(f"fleet contract has no usable rows at {contract_path}")
-    return names
+    return roles
 
 
 def _read_bounded_regular(path, label, dir_fd=None):
@@ -239,22 +242,27 @@ def emit_toml_string(value):
     return '"""\n' + escaped + '\n"""'
 
 
-def render_toml_bytes(name, desc, body):
+def render_toml_bytes(name, desc, body, readonly=False):
     if not ROLE_NAME_RE.match(name):
         raise ValueError(f"invalid role name: {name!r}")
     if has_invalid_toml_ctrl(desc) or has_invalid_toml_ctrl(body):
         die(f"{name}: source contains TOML-invalid control characters")
     instructions = CURRENT_CODEX_NOTE + "\n\n" + body
+    sandbox_line = 'sandbox_mode = "read-only"\n' if readonly else ""
     text = (
         f"{MANAGED_HEADER}\n"
         f'name = "{name}"\n'
-        f"description = {emit_toml_string(desc)}\n\n"
+        f"description = {emit_toml_string(desc)}\n"
+        f"{sandbox_line}\n"
         f"developer_instructions = {emit_toml_string(instructions)}\n"
     )
     # Round-trip verify exact TOML schema and values before staging or installing.
     parsed = tomllib.loads(text)
-    if set(parsed.keys()) != EXPECTED_KEYS:
+    expected_keys = (EXPECTED_KEYS | {"sandbox_mode"}) if readonly else EXPECTED_KEYS
+    if set(parsed.keys()) != expected_keys:
         die(f"{name}: rendered TOML has unexpected keys: {sorted(parsed.keys())}")
+    if readonly and parsed.get("sandbox_mode") != "read-only":
+        die(f"{name}: rendered TOML missing sandbox_mode = 'read-only'")
     if parsed["name"] != name:
         die(f"{name}: rendered TOML name mismatch")
     if parsed["description"].strip() != desc.strip():
@@ -348,15 +356,16 @@ def main():
     fleet_root, mirror_dir, contract_path, check_flag = sys.argv[1:5]
     check_only = check_flag == "1"
 
-    names = load_contract_names(fleet_root, contract_path)
+    roles = load_contract_roles(fleet_root, contract_path)
+    names = [n for n, _ in roles]
     contract_cf = {n.casefold(): n for n in names}
 
     # 1. Stage and verify ALL renders before touching mirror_dir.
     rendered = {}
-    for name in names:
+    for name, flag in roles:
         src = os.path.join(fleet_root, f"{name}.md")
         desc, body = parse_frontmatter(src, name)
-        rendered[name] = render_toml_bytes(name, desc, body)
+        rendered[name] = render_toml_bytes(name, desc, body, readonly=(flag in READONLY_FLAGS))
 
     if not os.path.exists(mirror_dir) and not os.path.islink(mirror_dir):
         if check_only:

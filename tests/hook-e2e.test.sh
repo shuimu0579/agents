@@ -8,45 +8,63 @@ SCRIPT_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || exit 2
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)" || exit 2
 HOOK="${HOOK_PATH:-${HOOK_SRC:-$REPO_ROOT/hooks/restrict-bash-by-agent.sh}}"
 WRITE_HOOK="${WRITE_HOOK_PATH:-${WRITE_HOOK_SRC:-$REPO_ROOT/hooks/restrict-mutator-write.sh}}"
-SETTINGS="${SETTINGS:-$REPO_ROOT/tests/fixtures/settings.json}"
+SETTINGS_SET=0
+RAW_SETTINGS=""
+if [[ -n "${SETTINGS+x}" ]]; then
+  SETTINGS_SET=1
+  RAW_SETTINGS="$SETTINGS"
+fi
 
 PASS=0
 FAIL=0
+SKIP=0
 
 pass() { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$1"; }
 fail() { FAIL=$((FAIL + 1)); printf 'FAIL  %s\n' "$1" >&2; }
+skip() { SKIP=$((SKIP + 1)); printf 'SKIP  %s\n' "$1"; }
 
 echo "==> hook E2E: settings registration + executable payload chain"
 
 TMP_ROOT="$(mktemp -d)" || { echo "FATAL: mktemp -d failed" >&2; exit 2; }
 [[ -n "$TMP_ROOT" && -d "$TMP_ROOT" ]] || { echo "FATAL: invalid TMP_ROOT" >&2; exit 2; }
 trap 'chmod -R u+rwx "$TMP_ROOT" 2>/dev/null; rm -rf -- "$TMP_ROOT"' EXIT
-mkdir -p "$TMP_ROOT/home/.claude" "$TMP_ROOT/cwd" || exit 2
+mkdir -p "$TMP_ROOT/home/.claude" "$TMP_ROOT/fixture-home/.claude" "$TMP_ROOT/cwd" || exit 2
 
-# In deterministic checkout mode, install the checkout fleet into an isolated
-# $TMP_ROOT/home/.claude/agents so fixture ~/.claude/agents/... paths never
-# depend on the real host HOME. Keep real HOME strictly for installed mode.
-if [[ "${FLEET_TEST_INSTALLED:-0}" == "1" ]]; then
-  REG_HOME="$HOME"
-  CHECK_HOOK="$HOOK"
-  CHECK_WRITE_HOOK="$WRITE_HOOK"
-else
-  REG_HOME="$TMP_ROOT/home"
-  ISO_FLEET="$REG_HOME/.claude/agents"
-  mkdir -p "$ISO_FLEET" || exit 2
-  cp -R "$REPO_ROOT/hooks" "$ISO_FLEET/hooks" || exit 2
-  cp -R "$REPO_ROOT/config" "$ISO_FLEET/config" || exit 2
-  cp -R "$REPO_ROOT/tools" "$ISO_FLEET/tools" || exit 2
-  chmod +x "$ISO_FLEET/hooks/restrict-bash-by-agent.sh" "$ISO_FLEET/hooks/restrict-mutator-write.sh" || exit 2
-  CHECK_HOOK="$ISO_FLEET/hooks/restrict-bash-by-agent.sh"
-  CHECK_WRITE_HOOK="$ISO_FLEET/hooks/restrict-mutator-write.sh"
+# Always validate the tracked repository fixture against an isolated checkout copy
+# so running on a host with ~/.claude/settings.json never skips fixture verification (F31).
+FIXTURE_SETTINGS="$REPO_ROOT/tests/fixtures/settings.json"
+LIVE_SETTINGS="$HOME/.claude/settings.json"
+if [[ "${FLEET_TEST_INSTALLED:-0}" == "1" && "$SETTINGS_SET" -eq 1 ]]; then
+  if [[ -z "$RAW_SETTINGS" ]]; then
+    fail "FLEET_TEST_INSTALLED=1 received empty SETTINGS override"
+    echo "==> result: $PASS passed, $FAIL failed, $SKIP skipped"
+    exit 1
+  elif ! [[ "$RAW_SETTINGS" -ef "$LIVE_SETTINGS" ]]; then
+    fail "FLEET_TEST_INSTALLED=1 requires live host $LIVE_SETTINGS (refusing override $RAW_SETTINGS)"
+    echo "==> result: $PASS passed, $FAIL failed, $SKIP skipped"
+    exit 1
+  fi
+elif [[ "${FLEET_TEST_INSTALLED:-0}" != "1" && "$SETTINGS_SET" -eq 1 && -z "$RAW_SETTINGS" ]]; then
+  fail "explicit SETTINGS override is empty"
+  echo "==> result: $PASS passed, $FAIL failed, $SKIP skipped"
+  exit 1
 fi
+FIXTURE_HOME="$TMP_ROOT/fixture-home"
+ISO_FLEET="$FIXTURE_HOME/.claude/agents"
+mkdir -p "$ISO_FLEET" || exit 2
+cp -R "$REPO_ROOT/hooks" "$ISO_FLEET/hooks" || exit 2
+cp -R "$REPO_ROOT/config" "$ISO_FLEET/config" || exit 2
+cp -R "$REPO_ROOT/tools" "$ISO_FLEET/tools" || exit 2
+chmod +x "$ISO_FLEET/hooks/restrict-bash-by-agent.sh" "$ISO_FLEET/hooks/restrict-mutator-write.sh" || exit 2
+FIXTURE_BASH_HOOK="$ISO_FLEET/hooks/restrict-bash-by-agent.sh"
+FIXTURE_WRITE_HOOK="$ISO_FLEET/hooks/restrict-mutator-write.sh"
 
 # Validate standalone absolute executable registration (no relative-path fallback)
 # and run both Bash and Write/Edit events directly through the registered command
 # from an unrelated cwd ($TMP_ROOT/cwd).
 check_registration() {
-  HOME="$REG_HOME" python3 -I -B - "$SETTINGS" "$1" "$2" "$TMP_ROOT" <<'REGISTRATION'
+  local reg_settings="$1" reg_home="$2" expected_hook="$3" mode="$4"
+  HOME="$reg_home" python3 -I -B - "$reg_settings" "$expected_hook" "$mode" "$TMP_ROOT" <<'REGISTRATION'
 import json, os, pathlib, re, shlex, subprocess, sys
 settings_file, expected, mode, temp = sys.argv[1:]
 expected = pathlib.Path(expected).resolve()
@@ -149,21 +167,80 @@ except (OSError, ValueError, TypeError, AttributeError, KeyError, re.error, subp
 REGISTRATION
 }
 
-if [[ -f "$SETTINGS" ]] && command -v python3 >/dev/null 2>&1 \
-   && check_registration "$CHECK_HOOK" bash; then
-  pass "settings registers restrict-bash-by-agent.sh under PreToolUse matcher Bash and chain works"
+# 1. Always verify the tracked repository fixture settings.json.
+if [[ -f "$FIXTURE_SETTINGS" ]] && command -v python3 >/dev/null 2>&1 \
+   && check_registration "$FIXTURE_SETTINGS" "$FIXTURE_HOME" "$FIXTURE_BASH_HOOK" bash; then
+  pass "fixture settings registers restrict-bash-by-agent.sh under PreToolUse matcher Bash and chain works"
 else
-  fail "restrict-bash-by-agent.sh registration or Bash E2E chain failed in $SETTINGS"
+  fail "restrict-bash-by-agent.sh fixture registration or Bash E2E chain failed in $FIXTURE_SETTINGS"
 fi
 
 [[ -x "$HOOK" ]] && pass "hook is executable: $HOOK" || fail "hook is missing or not executable: $HOOK"
 [[ -x "$WRITE_HOOK" ]] && pass "write self-protect hook is executable: $WRITE_HOOK" || fail "write self-protect hook is missing or not executable: $WRITE_HOOK"
 
-if [[ -f "$SETTINGS" ]] && command -v python3 >/dev/null 2>&1 \
-   && check_registration "$CHECK_WRITE_HOOK" write; then
-  pass "settings registers restrict-mutator-write.sh and its Write/Edit chain allows safe paths and denies protected paths"
+if [[ -f "$FIXTURE_SETTINGS" ]] && command -v python3 >/dev/null 2>&1 \
+   && check_registration "$FIXTURE_SETTINGS" "$FIXTURE_HOME" "$FIXTURE_WRITE_HOOK" write; then
+  pass "fixture settings registers restrict-mutator-write.sh and its Write/Edit chain allows safe paths and denies protected paths"
 else
-  fail "restrict-mutator-write.sh registration or registered Write/Edit chain failed in $SETTINGS"
+  fail "restrict-mutator-write.sh fixture registration or registered Write/Edit chain failed in $FIXTURE_SETTINGS"
+fi
+
+# 2. Additionally verify live host or explicitly overridden SETTINGS (dual-track, F31).
+if [[ "${FLEET_TEST_INSTALLED:-0}" == "1" ]]; then
+  if [[ -f "$LIVE_SETTINGS" ]] && command -v python3 >/dev/null 2>&1 \
+     && check_registration "$LIVE_SETTINGS" "$HOME" "$HOOK" bash; then
+    pass "installed settings registers restrict-bash-by-agent.sh and chain works ($LIVE_SETTINGS)"
+  else
+    fail "installed restrict-bash-by-agent.sh registration or Bash E2E chain failed in $LIVE_SETTINGS"
+  fi
+  if [[ -f "$LIVE_SETTINGS" ]] && command -v python3 >/dev/null 2>&1 \
+     && check_registration "$LIVE_SETTINGS" "$HOME" "$WRITE_HOOK" write; then
+    pass "installed settings registers restrict-mutator-write.sh and chain works ($LIVE_SETTINGS)"
+  else
+    fail "installed restrict-mutator-write.sh registration or Write/Edit E2E chain failed in $LIVE_SETTINGS"
+  fi
+elif [[ "$SETTINGS_SET" -eq 1 ]] && ! [[ "$RAW_SETTINGS" -ef "$FIXTURE_SETTINGS" ]]; then
+  if [[ ! -f "$RAW_SETTINGS" ]]; then
+    fail "explicit SETTINGS override does not exist: $RAW_SETTINGS"
+  elif command -v python3 >/dev/null 2>&1 \
+       && check_registration "$RAW_SETTINGS" "$FIXTURE_HOME" "$FIXTURE_BASH_HOOK" bash \
+       && check_registration "$RAW_SETTINGS" "$FIXTURE_HOME" "$FIXTURE_WRITE_HOOK" write; then
+    pass "override settings registers both hooks and chains work ($RAW_SETTINGS)"
+  else
+    fail "override settings registration or E2E chain failed in $RAW_SETTINGS"
+  fi
+  if [[ -e "$HOME/.claude/agents/hooks/restrict-bash-by-agent.sh" ]] \
+     && [[ "$REPO_ROOT" -ef "$HOME/.claude/agents" ]] && ! [[ "$RAW_SETTINGS" -ef "$LIVE_SETTINGS" ]]; then
+    if [[ ! -f "$LIVE_SETTINGS" ]]; then
+      skip "live host ~/.claude/settings.json absent (not registered on host)"
+    elif command -v python3 >/dev/null 2>&1 \
+         && check_registration "$LIVE_SETTINGS" "$HOME" "$HOME/.claude/agents/hooks/restrict-bash-by-agent.sh" bash \
+         && check_registration "$LIVE_SETTINGS" "$HOME" "$HOME/.claude/agents/hooks/restrict-mutator-write.sh" write; then
+      pass "live host settings registers both hooks and chains work ($LIVE_SETTINGS)"
+    else
+      fail "live host registration or E2E chain failed in $LIVE_SETTINGS"
+    fi
+  fi
+elif [[ -e "$HOME/.claude/agents/hooks/restrict-bash-by-agent.sh" ]] \
+     && [[ "$REPO_ROOT" -ef "$HOME/.claude/agents" ]]; then
+  if [[ ! -f "$LIVE_SETTINGS" ]]; then
+    skip "live host ~/.claude/settings.json absent (not registered on host)"
+  else
+    if command -v python3 >/dev/null 2>&1 \
+       && check_registration "$LIVE_SETTINGS" "$HOME" "$HOME/.claude/agents/hooks/restrict-bash-by-agent.sh" bash; then
+      pass "live host settings registers restrict-bash-by-agent.sh and chain works ($LIVE_SETTINGS)"
+    else
+      fail "live host restrict-bash-by-agent.sh registration or Bash E2E chain failed in $LIVE_SETTINGS"
+    fi
+    if command -v python3 >/dev/null 2>&1 \
+       && check_registration "$LIVE_SETTINGS" "$HOME" "$HOME/.claude/agents/hooks/restrict-mutator-write.sh" write; then
+      pass "live host settings registers restrict-mutator-write.sh and chain works ($LIVE_SETTINGS)"
+    else
+      fail "live host restrict-mutator-write.sh registration or Write/Edit E2E chain failed in $LIVE_SETTINGS"
+    fi
+  fi
+else
+  skip "live host ~/.claude/settings.json registration check (not running from installed ~/.claude/agents)"
 fi
 
 # Exercise the live 6-role contract directly.
@@ -240,5 +317,5 @@ else
   fail "live contract did not deny generic command (exit=$live_rc; output: $(printf '%s' "$live_denied" | tr '\n' ' | '))"
 fi
 
-echo "==> result: $PASS passed, $FAIL failed"
+echo "==> result: $PASS passed, $FAIL failed, $SKIP skipped"
 [[ "$FAIL" -eq 0 ]]

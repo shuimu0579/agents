@@ -9,6 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || exit 2
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)" || exit 2
 BASH_HOOK="$REPO_ROOT/hooks/restrict-bash-by-agent.sh"
 WRITE_HOOK="$REPO_ROOT/hooks/restrict-mutator-write.sh"
+TEST_BASH="${RUNNER_BASH:-${BASH:-/bin/bash}}"
 
 command -v jq >/dev/null 2>&1 || { echo "FATAL: jq required" >&2; exit 2; }
 
@@ -48,17 +49,17 @@ ln -s "$CANARY_SALT" "$CFG_SYM_SALT/hooks/audit/.salt" || exit 2
 
 b_sym_rc=0; w_sym_rc=0; s_sym_rc=0
 printf '%s' '{"session_id":"s1","agent_type":"vorenus","tool_input":{"command":"git status"}}' | \
-  env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$CFG_SYM_LOG" bash "$BASH_HOOK" >/dev/null 2>&1 || b_sym_rc=$?
+  env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$CFG_SYM_LOG" "$TEST_BASH" "$BASH_HOOK" >/dev/null 2>&1 || b_sym_rc=$?
 printf '%s' "$(jq -nc --arg p "$TMPD/safe.txt" '{session_id:"s1",agent_type:"vorenus",tool_input:{file_path:$p}}')" | \
-  env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$CFG_SYM_LOG" bash "$WRITE_HOOK" >/dev/null 2>&1 || w_sym_rc=$?
+  env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$CFG_SYM_LOG" "$TEST_BASH" "$WRITE_HOOK" >/dev/null 2>&1 || w_sym_rc=$?
 printf '%s' '{"session_id":"s1","agent_type":"vorenus","tool_input":{"command":"git status"}}' | \
-  env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$CFG_SYM_SALT" bash "$BASH_HOOK" >/dev/null 2>&1 || s_sym_rc=$?
+  env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$CFG_SYM_SALT" "$TEST_BASH" "$BASH_HOOK" >/dev/null 2>&1 || s_sym_rc=$?
 
 CFG_REG="$TMPD/cfg-reg"
 mkdir -p "$CFG_REG/hooks/audit" && chmod 700 "$CFG_REG/hooks/audit" || exit 2
 ctrl_rc=0
 printf '%s' '{"session_id":"s1","agent_type":"vorenus","tool_input":{"command":"git status"}}' | \
-  env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$CFG_REG" bash "$BASH_HOOK" >/dev/null 2>&1 || ctrl_rc=$?
+  env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$CFG_REG" "$TEST_BASH" "$BASH_HOOK" >/dev/null 2>&1 || ctrl_rc=$?
 
 if [[ "$b_sym_rc" -eq 0 && "$w_sym_rc" -eq 0 && "$s_sym_rc" -eq 0 && "$ctrl_rc" -eq 0 ]] \
    && python3 -I -B - "$CANARY_LOG" "$CANARY_SALT" "$VALID_SALT_HEX" "$CFG_SYM_SALT/hooks/audit/gate.log" "$CFG_REG/hooks/audit/gate.log" <<'PY'
@@ -84,7 +85,7 @@ check_live_bash() {
   local desc="$1" cmd="$2" want_rc="$3" want_rule="$4" payload out rc=0
   payload=$(jq -nc --arg c "$cmd" '{agent_type:"vorenus", tool_input:{command:$c}}')
   out="$(cd "$TMPD" && printf '%s' "$payload" | env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" \
-    CLAUDE_CONFIG_DIR="$CFG_REG" bash "$BASH_HOOK" 2>&1)" || rc=$?
+    CLAUDE_CONFIG_DIR="$CFG_REG" "$TEST_BASH" "$BASH_HOOK" 2>&1)" || rc=$?
   if [[ "$rc" -eq "$want_rc" ]] && { [[ -z "$want_rule" ]] || [[ "$out" == *"rule:$want_rule"* ]]; }; then
     ok "$desc"
   else

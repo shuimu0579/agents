@@ -11,6 +11,7 @@ BASH_HOOK_SRC="${BASH_HOOK_SRC:-$REPO_ROOT/hooks/restrict-bash-by-agent.sh}"
 WRITE_HOOK_SRC="${WRITE_HOOK_SRC:-$REPO_ROOT/hooks/restrict-mutator-write.sh}"
 LIVE_CONTRACT_FILE="$REPO_ROOT/config/agent-contract.tsv"
 LIVE_ROUTES_FILE="$REPO_ROOT/config/cli-routes.tsv"
+TEST_BASH="${RUNNER_BASH:-${BASH:-/bin/bash}}"
 
 command -v jq >/dev/null 2>&1 || { echo "FATAL: jq required" >&2; exit 2; }
 
@@ -54,7 +55,7 @@ probe_bash() {
   local payload rc=0 out
   payload=$(jq -nc --arg a "$agent" --arg c "$cmd" '{agent_type:$a, tool_input:{command:$c}}')
   out="$(cd "$TEST_CWD" && printf '%s' "$payload" | env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" \
-    CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$@" bash "$BASH_HOOK" 2>&1)" || rc=$?
+    CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$@" "$TEST_BASH" "$BASH_HOOK" 2>&1)" || rc=$?
   if [[ "$rc" -eq "$want_rc" ]] && { [[ -z "$want_rule" ]] || [[ "$out" == *"(rule:$want_rule)"* ]]; }; then
     ok "$desc"
   else
@@ -66,7 +67,7 @@ probe_raw() {
   local desc="$1" hook="$2" payload="$3" want_rc="$4" want_rule="$5"; shift 5
   local rc=0 out
   out="$(cd "$TEST_CWD" && printf '%s' "$payload" | env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" \
-    CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$@" bash "$hook" 2>&1)" || rc=$?
+    CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$@" "$TEST_BASH" "$hook" 2>&1)" || rc=$?
   if [[ "$rc" -eq "$want_rc" ]] && { [[ -z "$want_rule" ]] || [[ "$out" == *"(rule:$want_rule)"* ]]; }; then
     ok "$desc"
   else
@@ -79,7 +80,7 @@ probe_write() {
   local payload rc=0 out
   payload=$(jq -nc --arg a "$agent" --arg f "$fp" '{agent_type:$a, tool_input:{file_path:$f}}')
   out="$(cd "$TEST_CWD" && printf '%s' "$payload" | env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" \
-    CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$@" bash "$WRITE_HOOK" 2>&1)" || rc=$?
+    CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$@" "$TEST_BASH" "$WRITE_HOOK" 2>&1)" || rc=$?
   if [[ "$rc" -eq "$want_rc" ]] && { [[ -z "$want_rule" ]] || [[ "$out" == *"(rule:$want_rule)"* ]]; }; then
     ok "$desc"
   else
@@ -115,12 +116,12 @@ make_stub_dir "$NOJQ" bash sh sed grep awk tr cat env head cut uname dirname bas
 
 ctrl8_rc=0
 cd "$TEST_CWD" && printf '%s' '{"agent_type":"vorenus","tool_input":{"command":"git status"}}' | \
-  env -i PATH="$NOJQ" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" bash "$BASH_HOOK" >/dev/null 2>&1 || ctrl8_rc=$?
+  env -i PATH="$NOJQ" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$TEST_BASH" "$BASH_HOOK" >/dev/null 2>&1 || ctrl8_rc=$?
 escaped='{"\u0061gent_type":"vorenus","tool_input":{"command":"rm -rf /tmp/p1-probe"}}'
 out8=""
 rc8=0
 out8="$(cd "$TEST_CWD" && printf '%s' "$escaped" | env -i PATH="$NOJQ" HOME="$TMPD" TMPDIR="$TMPD" \
-  CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" bash "$BASH_HOOK" 2>&1)" || rc8=$?
+  CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$TEST_BASH" "$BASH_HOOK" 2>&1)" || rc8=$?
 if [[ "$ctrl8_rc" -eq 0 && "$rc8" -eq 2 && "$out8" == *'(rule:deny-destructive)'* ]]; then
   ok '#8 jq-absent: escaped agent_type key still attributed (rule:deny-destructive)'
 else
@@ -142,7 +143,7 @@ payload13=$(jq -nc --arg f "$FLEET/hooks/lib/../restrict-bash-by-agent.sh" '{age
 out13=""
 rc13=0
 out13="$(cd "$TEST_CWD" && printf '%s' "$payload13" | env -i PATH="$NOPY" HOME="$TMPD" TMPDIR="$TMPD" \
-  CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" bash "$WRITE_HOOK" 2>&1)" || rc13=$?
+  CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$TEST_BASH" "$WRITE_HOOK" 2>&1)" || rc13=$?
 if [[ "$rc13" -eq 2 && "$out13" == *'(rule:lib)'* ]]; then
   ok '#13 attributed write without python3 fails closed (rule:lib)'
 else

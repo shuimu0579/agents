@@ -11,6 +11,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)" || exit 2
 HOOK="$REPO_ROOT/hooks/restrict-bash-by-agent.sh"
 LIVE_CONTRACT="$REPO_ROOT/config/agent-contract.tsv"
 LIVE_ROUTES="$REPO_ROOT/config/cli-routes.tsv"
+TEST_BASH="${RUNNER_BASH:-${BASH:-/bin/bash}}"
 
 command -v jq >/dev/null 2>&1 || { echo "FATAL: jq required" >&2; exit 2; }
 
@@ -35,7 +36,7 @@ run_probe() {
     '{session_id:$s, agent_type:$a, tool_input:{command:$c}}')
   LAST_RC=0
   LAST_ERR="$(cd "$dir" && printf '%s' "$payload" | env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" \
-      CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" bash "$hook_path" 2>&1 >/dev/null)" || LAST_RC=$?
+      CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$TEST_BASH" "$hook_path" 2>&1 >/dev/null)" || LAST_RC=$?
 }
 
 make_damaged_fleet() {
@@ -175,7 +176,7 @@ run_probe vorenus "$TMPD/fleet-missing/hooks/restrict-bash-by-agent.sh" "$REPO_R
 main_rc=0
 printf '%s' '{"tool_input":{"command":"git status"}}' | \
   env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" \
-  bash "$HOOK" >/dev/null 2>&1 || main_rc=$?
+  "$TEST_BASH" "$HOOK" >/dev/null 2>&1 || main_rc=$?
 [[ "$main_rc" -eq 0 ]] && ok "main session (no agent_type) passes through" \
                        || bad "main session constrained (exit=$main_rc)"
 

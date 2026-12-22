@@ -44,6 +44,7 @@ DEFAULT_STDIN_TIMEOUT_SEC = 2.0
 DEFAULT_HEARTBEAT_SEC = 30.0
 GIT_SNAPSHOT_TIMEOUT_SEC = 10.0
 MAX_UNTRACKED_HASH_BYTES = 50 * 1024 * 1024
+MAX_TAIL_SCAN_BYTES = 1024 * 1024
 READONLY_DENY_RULES = ["write_file(*)", "edit_file(*)", "command(*)"]
 GROK_READONLY_TOOLS = "read_file,grep,list_dir"
 
@@ -61,6 +62,15 @@ SPAWN_ERROR_SENTINEL = -1
 TIMEOUT_RC = 124
 PERMANENT_EXIT_CODES = frozenset({2, 126, 127})
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+SECRET_ASSIGN_SCAN_RE = re.compile(
+    r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
+    r"refresh[_-]?token|private[_-]?key|token|secret|password)[\"']?\s*[:=]\s*)"
+    r"(?:"
+    r"(?P<closed>\"(?:\\.|[^\"\\\n\r\x0b\x0c])*\"|'(?:\\.|[^'\\\n\r\x0b\x0c])*')"
+    r"|(?P<unclosed>\"(?:\\.|[^\"\\\n\r\x0b\x0c])*(?:\\)?$|'(?:\\.|[^'\\\n\r\x0b\x0c])*(?:\\)?$)"
+    r"|(?P<bare>[^\s,'\";}]+)"
+    r")"
+)
 SECRET_PATTERNS = (
     re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,;\"']+"),
     re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
@@ -69,11 +79,11 @@ SECRET_PATTERNS = (
         r"gh[pousr]_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}|"
         r"AIza[0-9A-Za-z_-]{16,}|ya29\.[0-9A-Za-z._-]{10,})"
     ),
-    re.compile(
-        r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
-        r"refresh[_-]?token|private[_-]?key|token|secret|password)[\"']?\s*[:=]\s*)"
-        r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,'\";}]+)"
-    ),
+)
+SECRET_FULL_LINE_RE = re.compile(
+    r"(?i)^[ \t]*([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
+    r"refresh[_-]?token|private[_-]?key|token|secret|password)[\"']?\s*[:=]\s*)"
+    r"(?:\"(?:\\.|[^\"\\\n\r\x0b\x0c])*\"|'(?:\\.|[^'\\\n\r\x0b\x0c])*')[ \t]*$"
 )
 GIT_ALLOWED_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "LOGNAME")
 
@@ -915,18 +925,31 @@ def _copy_fd_to_stdout(out_f):
         return False
 
 
-def _redact_secrets(text):
+def _redact_line_with_state(text):
     cleaned = ANSI_ESCAPE_RE.sub("", text)
+    opened_unclosed = False
+
+    def _repl(m):
+        nonlocal opened_unclosed
+        if m.group("unclosed") is not None:
+            opened_unclosed = True
+        return m.group(1) + "[REDACTED]"
+
+    cleaned = SECRET_ASSIGN_SCAN_RE.sub(_repl, cleaned)
     for pat in SECRET_PATTERNS:
         if pat.groups >= 1:
             cleaned = pat.sub(r"\1[REDACTED]", cleaned)
         else:
             cleaned = pat.sub("[REDACTED]", cleaned)
-    return cleaned
+    return cleaned, opened_unclosed
+
+
+def _redact_secrets(text):
+    return _redact_line_with_state(text)[0]
 
 
 def _tail_summary_fd(out_f):
-    """Extract redacted, sanitized last non-empty line (max 200 chars) (F25)."""
+    """Extract redacted, sanitized last non-empty line (max 200 chars) (F25, R2-4, R3-1, R4-1)."""
     if out_f is None or out_f.closed:
         return "<empty>"
     try:
@@ -934,22 +957,40 @@ def _tail_summary_fd(out_f):
         size = out_f.tell()
         if size <= 0:
             return "<empty>"
-        truncated = size > 65536
-        out_f.seek(size - 65536 if truncated else 0)
-        data = out_f.read()
+        if size > MAX_TAIL_SCAN_BYTES:
+            return "<redacted-oversized-output>"
+        out_f.seek(0)
+        data = out_f.read(MAX_TAIL_SCAN_BYTES + 1)
     except OSError:
         return "<unreadable>"
-    if truncated:
-        nl = data.find(b"\n")
-        if nl == -1:
-            return "<redacted-oversized-line>"
-        data = data[nl + 1 :]
-    text = data.decode("utf-8", errors="replace")
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    if not lines:
+    if len(data) > MAX_TAIL_SCAN_BYTES:
+        return "<redacted-oversized-output>"
+    raw_lines = re.split(rb"\r\n|\r|\n|\x0b|\x0c", data)
+    in_secret_quote = False
+    last_non_empty = ""
+    for raw_line in raw_lines:
+        if len(raw_line) > 65536:
+            # Fail closed immediately if an oversized line may carry an unclosed secret quote.
+            if in_secret_quote or b'"' in raw_line or b"'" in raw_line:
+                return "<redacted-oversized-line>"
+            last_non_empty = "<redacted-oversized-line>"
+            continue
+        line = ANSI_ESCAPE_RE.sub("", raw_line.decode("utf-8", errors="replace"))
+        if not line.strip():
+            continue
+        if in_secret_quote:
+            # Monotonic fail-closed latch: never clear quote state or emit unredacted suffixes.
+            fm = SECRET_FULL_LINE_RE.match(line)
+            last_non_empty = (fm.group(1) + "[REDACTED]") if fm else "[REDACTED]"
+            continue
+        cleaned, opened_unclosed = _redact_line_with_state(line)
+        if opened_unclosed:
+            in_secret_quote = True
+        if cleaned.strip():
+            last_non_empty = cleaned
+    if not last_non_empty:
         return "<empty>"
-    raw_last = _redact_secrets(lines[-1])
-    last = "".join(ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in raw_last).strip()
+    last = "".join(ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in last_non_empty).strip()
     if len(last) > 200:
         last = last[:197] + "..."
     return last or "<empty>"
@@ -1055,26 +1096,34 @@ def _supervise_attempt(
 
 
 def _run_chain(fleet_root, access_mode, chain, prompt):
+    prev_handlers = {
+        s: signal.getsignal(s)
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD)
+    }
     wake_r, wake_w = os.pipe()
-    os.set_blocking(wake_r, False)
-    os.set_blocking(wake_w, False)
-    signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
-
-    cancel_sig = [None]
-
-    def on_cancel(signum, _frame):
-        if cancel_sig[0] is None:
-            cancel_sig[0] = signum
-
-    signal.signal(signal.SIGINT, on_cancel)
-    signal.signal(signal.SIGTERM, on_cancel)
-    signal.signal(signal.SIGHUP, on_cancel)
-    signal.signal(signal.SIGCHLD, lambda _s, _f: None)
+    prev_wakeup_fd = -1
+    wakeup_installed = False
 
     tmpdir = None
     in_f = None
     out_f = None
     try:
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        prev_wakeup_fd = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+        wakeup_installed = True
+
+        cancel_sig = [None]
+
+        def on_cancel(signum, _frame):
+            if cancel_sig[0] is None:
+                cancel_sig[0] = signum
+
+        signal.signal(signal.SIGINT, on_cancel)
+        signal.signal(signal.SIGTERM, on_cancel)
+        signal.signal(signal.SIGHUP, on_cancel)
+        signal.signal(signal.SIGCHLD, lambda _s, _f: None)
+
         try:
             tmpdir = tempfile.mkdtemp(prefix="agent-cli.")
             os.chmod(tmpdir, 0o700)
@@ -1227,7 +1276,19 @@ def _run_chain(fleet_root, access_mode, chain, prompt):
                 in_f.close()
             except OSError:
                 pass
-        signal.set_wakeup_fd(-1)
+        if wakeup_installed:
+            try:
+                signal.set_wakeup_fd(prev_wakeup_fd)
+            except (OSError, ValueError):
+                try:
+                    signal.set_wakeup_fd(-1)
+                except (OSError, ValueError):
+                    pass
+        for sig, handler in prev_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
         for fd in (wake_r, wake_w):
             try:
                 os.close(fd)
@@ -1278,7 +1339,12 @@ def main(argv=None):
         _write_stderr(f"agent-cli: policy error ({exc.rule}): {exc.message}\n")
         return 2
 
-    role = args[1] if len(args) >= 2 else ""
+    rest = args[1:]
+    require_readonly = False
+    if rest and rest[0] == "--require-readonly":
+        require_readonly = True
+        rest = rest[1:]
+    role = rest[0] if len(rest) >= 1 else ""
     if role in ("", "-h", "--help"):
         _write_stderr(
             "usage: agent-cli.sh <role> <prompt words...>\n"
@@ -1286,7 +1352,7 @@ def main(argv=None):
         )
         return 2
 
-    prompt_args = args[2:]
+    prompt_args = rest[1:]
     for arg in prompt_args:
         if arg.startswith("-"):
             _write_stderr("agent-cli: option-looking argument refused\n")
@@ -1317,6 +1383,11 @@ def main(argv=None):
         return 2
 
     access_mode, chain = routes[role]
+    if require_readonly and access_mode != "readonly":
+        _write_stderr(
+            f"agent-cli: refusing non-readonly role {role!r} (access_mode={access_mode}) under --require-readonly\n"
+        )
+        return 2
     return _run_chain(fleet_root, access_mode, chain, prompt)
 
 

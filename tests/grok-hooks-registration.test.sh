@@ -300,6 +300,7 @@ PY
 
 TOTAL_PASS=0
 TOTAL_FAIL=0
+TOTAL_SKIP=0
 
 consume_results() {
   local results="$1"
@@ -350,9 +351,10 @@ elif command -v grok >/dev/null 2>&1; then
   fi
   consume_results "$vout"
 else
-  echo "NOTE  skipped live Grok registration inspection (no native file and no grok binary)"
+  TOTAL_SKIP=$((TOTAL_SKIP + 1))
+  echo "SKIP  live Grok registration inspection (no native file and no grok binary)"
 fi
 
 echo
-echo "==> result: $TOTAL_PASS passed, $TOTAL_FAIL failed"
+echo "==> result: $TOTAL_PASS passed, $TOTAL_FAIL failed, $TOTAL_SKIP skipped"
 [[ "$TOTAL_FAIL" -eq 0 ]]

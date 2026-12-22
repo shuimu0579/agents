@@ -20,10 +20,11 @@ AGENT_CONTRACT_FILE="$AGENTS_DIR/config/agent-contract.tsv"
 REPO_OUTPUT_CONTRACT="$AGENTS_DIR/docs/agent-output-contract.md"
 POLICY_PY="$AGENTS_DIR/hooks/lib/py/policy.py"
 LIVE_OUTPUT_CONTRACT="${OUTPUT_CONTRACT:-$HOME/.claude/agents/docs/agent-output-contract.md}"
+TEST_BASH="${RUNNER_BASH:-${BASH:-/bin/bash}}"
 STRICT=0
 for arg in "$@"; do [[ "$arg" == "--strict" ]] && STRICT=1; done
 
-cd "$AGENTS_DIR"
+cd "$AGENTS_DIR" || exit 2
 
 FAILS=0
 WARNS=0
@@ -32,6 +33,13 @@ LINES_OUT=()
 fail() { FAILS=$((FAILS + 1)); LINES_OUT+=("FAIL  $1"); }
 warn() { WARNS=$((WARNS + 1)); LINES_OUT+=("WARN  $1"); }
 note() { LINES_OUT+=("ok    $1"); }
+
+for _root_md in ./*.md; do
+  [[ -e "$_root_md" || -L "$_root_md" ]] || continue
+  if [[ -L "$_root_md" || ! -f "$_root_md" ]]; then
+    fail "fleet: symlinked or non-regular root Markdown refused: $_root_md"
+  fi
+done
 
 # frontmatter_block <file> -> only the leading, delimited YAML block.
 frontmatter_block() {
@@ -240,7 +248,7 @@ while IFS='|' read -r name exp_tools exp_model domain_statuses flag; do
   f="$name.md"
   base="$name"
 
-  if [[ ! -f "$f" ]]; then fail "$f: contract row '$name' but file missing"; continue; fi
+  if [[ -L "$f" || ! -f "$f" ]]; then fail "$f: contract row '$name' missing or symlinked/non-regular"; continue; fi
 
   if ! frontmatter="$(frontmatter_block "$f")"; then
     fail "$f: missing leading --- frontmatter block or closing delimiter"
@@ -425,7 +433,17 @@ done <<< "$CONTRACT"
 _today="$(date +%F)"
 q_out=""
 q_rc=0
-q_out="$(grep -hoE 'Issue #[0-9]+; expires [0-9]{4}-[0-9]{2}-[0-9]{2}' ./*.md 2>/dev/null)" || q_rc=$?
+q_files=()
+for _qf in ./*.md; do
+  [[ -e "$_qf" || -L "$_qf" ]] || continue
+  if [[ -L "$_qf" || ! -f "$_qf" ]]; then
+    continue
+  fi
+  q_files+=("$_qf")
+done
+if [[ "${#q_files[@]}" -gt 0 ]]; then
+  q_out="$(grep -hoE 'Issue #[0-9]+; expires [0-9]{4}-[0-9]{2}-[0-9]{2}' "${q_files[@]}" 2>/dev/null)" || q_rc=$?
+fi
 if [[ "$q_rc" -gt 1 ]]; then
   fail "fleet: quarantine expiry scan failed (rc=$q_rc)"
 elif [[ -n "$q_out" ]]; then
@@ -446,7 +464,14 @@ fi
 DISCOVERED=()
 find_tmp="$(mktemp)" || { fail "fleet: cannot create temp file for discovery"; exit 1; }
 trap 'rm -f -- "$find_tmp"' EXIT
-if ! find . \( -path './.git' -o -path './.tokenize' -o -path './.cc-suite' -o -path './.claude' \) -prune -o -name '*.md' -print0 > "$find_tmp"; then
+md_links="$(find . \( -path './.git' -o -path './.tokenize' -o -path './.cc-suite' -o -path './.claude' \) -prune -o -name '*.md' -type l -print)" || {
+  fail "fleet: recursive Markdown symlink scan failed"
+  md_links=""
+}
+if [[ -n "$md_links" ]]; then
+  fail "fleet: symlinked Markdown file(s) refused: $(printf '%s' "$md_links" | tr '\n' ' ')"
+fi
+if ! find . \( -path './.git' -o -path './.tokenize' -o -path './.cc-suite' -o -path './.claude' \) -prune -o -name '*.md' -type f -print0 > "$find_tmp"; then
   fail "fleet: recursive Markdown discovery failed"
 else
   while IFS= read -r -d '' f; do
@@ -517,8 +542,8 @@ if command -v python3 >/dev/null 2>&1 && [[ -f hooks/restrict-bash-by-agent.sh &
     sed 's/^mark|\(.*\)|review_cli$/mark|\1|executor/' "$AGENT_CONTRACT_FILE" > "$probe_dir/config/agent-contract.tsv"
     chmod +x "$probe_dir/hooks/restrict-bash-by-agent.sh"
     f5_def_rc=0; f5_mod_rc=0
-    printf '%s' '{"agent_type":"mark","tool_input":{"command":"git status"}}' | env -i PATH="$PATH" HOME="$probe_dir" TMPDIR="$probe_dir" bash "$AGENTS_DIR/hooks/restrict-bash-by-agent.sh" >/dev/null 2>&1 || f5_def_rc=$?
-    printf '%s' '{"agent_type":"mark","tool_input":{"command":"git status"}}' | env -i PATH="$PATH" HOME="$probe_dir" TMPDIR="$probe_dir" bash "$probe_dir/hooks/restrict-bash-by-agent.sh" >/dev/null 2>&1 || f5_mod_rc=$?
+    printf '%s' '{"agent_type":"mark","tool_input":{"command":"git status"}}' | env -i PATH="$PATH" HOME="$probe_dir" TMPDIR="$probe_dir" "$TEST_BASH" "$AGENTS_DIR/hooks/restrict-bash-by-agent.sh" >/dev/null 2>&1 || f5_def_rc=$?
+    printf '%s' '{"agent_type":"mark","tool_input":{"command":"git status"}}' | env -i PATH="$PATH" HOME="$probe_dir" TMPDIR="$probe_dir" "$TEST_BASH" "$probe_dir/hooks/restrict-bash-by-agent.sh" >/dev/null 2>&1 || f5_mod_rc=$?
     rm -rf -- "$probe_dir"
     if [[ "$f5_def_rc" -eq 2 && "$f5_mod_rc" -eq 0 ]]; then
       note "fleet: Bash gate behaviorally follows config/agent-contract.tsv"
@@ -676,25 +701,644 @@ PY
   fi
 fi
 
-# F05: forbid machine-specific /Users/<name>/ paths across active definitions, scripts, Python gates, and config.
-hardcoded_users=""
-scan_files=()
-for pattern in './*.md' 'hooks/*.sh' 'hooks/lib/*.sh' 'hooks/lib/py/*.py' 'config/*.tsv' 'tools/*.sh' 'scripts/*.sh'; do
-  for f in $pattern; do
-    [[ -f "$f" ]] && scan_files+=("$f")
-  done
-done
-for f in "${scan_files[@]+"${scan_files[@]}"}"; do
-  grc=0
-  matches="$(grep -nE '/Users/[A-Za-z0-9_-][A-Za-z0-9._-]*/' "$f")" || grc=$?
-  if [[ "$grc" -gt 1 ]]; then
-    fail "fleet: F05 path scan failed on $f (rc=$grc)"
-  elif [[ -n "$matches" ]]; then
-    hardcoded_users+="${f}: ${matches}"$'\n'
+# F31: prompt-route cross-check (reusing shared policy.py) + merge-conflict marker check.
+if ! command -v python3 >/dev/null 2>&1; then
+  fail "fleet: python3 is required for F31 prompt-route cross-check"
+elif [[ ! -f "$POLICY_PY" ]]; then
+  fail "fleet: missing shared policy validator $POLICY_PY for F31 prompt-route cross-check"
+else
+  pr_out=""
+  pr_rc=0
+  pr_out="$(python3 -I -B - "$AGENTS_DIR" 2>&1 <<'PY'
+import os, re, shlex, stat, sys
+
+agents_dir = sys.argv[1]
+sys.path.insert(0, os.path.join(agents_dir, "hooks", "lib", "py"))
+from policy import PolicyError, load_fleet_policy
+
+VENDOR_MODEL_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"gemini-(?:[0-9][a-z0-9.-]*|(?:pro|flash|ultra|nano|helium|neon|carbon|hydrogen|argon)(?:-[a-z0-9.-]+)?)|"
+    r"gpt-(?:[0-9][a-z0-9.-]*|oss-[0-9][a-z0-9.-]*)|"
+    r"grok-(?:[0-9][a-z0-9.-]*|code-[a-z0-9.-]*[0-9][a-z0-9.-]*)|"
+    r"claude-(?:[0-9]+(?:[.-][0-9]+)*-(?:opus|sonnet|haiku)|(?:opus|sonnet|haiku)-[0-9])[a-z0-9.-]*"
+    r")(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+ACCESS_MODE_DECL_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])[\"'*\x60_]{0,3}access_mode[\"'*\x60_]{0,3}\s*[:=][\"'*\x60_]{0,3}\s*"
+    r"[\"'*\x60_]{0,3}([A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)[\"'*\x60_]{0,3}(?![A-Za-z0-9_-])"
+)
+FENCE_OPEN_RE = re.compile(r"^([ ]{0,3})(\x60{3,}|~{3,})(.*)$")
+INLINE_CODE_RE = re.compile(r"\x60([^\x60]+)\x60")
+CONFLICT_RE = re.compile(r"^(<{7,}|={7,}|>{7,})(?:\s|$)", re.MULTILINE)
+WRAPPER_REF_RE = re.compile(r"agent-cli\.sh")
+PROSE_WRAPPER_RE = re.compile(
+    r"(?:^|[\s;&|])"
+    r"(?:"
+    r"command\s+(?:(?:-[pvV]+|--)\s+){0,4}|"
+    r"exec\s+(?:(?:-[cl]+|--|-a\s+\S+)\s+){0,4}|"
+    r"(?:\S*/)?env\s+(?:(?:-[i0]|--ignore-environment|-u\S+|--unset=\S+|--|(?:-u|--unset)\s+\S+|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+){0,6}"
+    r")?"
+    r"(?:(?:/usr)?/bin/)?(?:bash|sh)\s+(?:(?:-[a-zA-Z]+|--|\+[a-zA-Z]+|[-+][oO]\s+\S+)\s+){0,4}\S*agent-cli\.sh"
+)
+EXEC_FENCE_LANGS = frozenset({"", "bash", "sh", "shell", "zsh", "console"})
+SHELL_SEPS = frozenset({";", "&&", "||", "|", "&"})
+INTERPS = frozenset({"bash", "sh", "/bin/bash", "/bin/sh", "/usr/bin/bash", "/usr/bin/sh", "source", "."})
+SHELL_OPT_WITH_ARG = frozenset({"-o", "+o", "-O", "+O"})
+MAX_SCAN_BYTES = 1024 * 1024
+
+
+def _read_regular_utf8(path, max_bytes=MAX_SCAN_BYTES):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")
+        if st.st_size > max_bytes:
+            raise OSError(f"file exceeds {max_bytes} byte scan limit")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise OSError(f"file exceeds {max_bytes} byte scan limit")
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
+
+
+def _strip_html_comments_line(line, in_comment):
+    out = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if in_comment:
+            end = line.find("-->", i)
+            if end == -1:
+                return "".join(out), True
+            i = end + 3
+            in_comment = False
+        else:
+            start = line.find("<!--", i)
+            if start == -1:
+                out.append(line[i:])
+                return "".join(out), False
+            out.append(line[i:start])
+            i = start + 4
+            in_comment = True
+    return "".join(out), in_comment
+
+
+def _strip_unquoted_comment(line):
+    quote = None
+    esc = False
+    for i, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and quote != "'":
+            esc = True
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
+            return line[:i]
+    return line
+
+
+def _is_line_continuation(raw_line):
+    uncommented = _strip_unquoted_comment(raw_line)
+    if len(uncommented) != len(raw_line):
+        return False
+    n_bs = len(raw_line) - len(raw_line.rstrip("\\"))
+    return (n_bs % 2) == 1
+
+
+def _extract_heredocs(line, arith_stack):
+    heredocs = []
+    quote = None
+    esc = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and quote != "'":
+            esc = True
+            i += 1
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if arith_stack:
+            if line[i : i + 3] == "\x24((":
+                arith_stack.append(0)
+                i += 3
+                continue
+            if ch == "(":
+                arith_stack[-1] += 1
+                i += 1
+                continue
+            if ch == ")":
+                if arith_stack[-1] > 0:
+                    arith_stack[-1] -= 1
+                    i += 1
+                    continue
+                if i + 1 < n and line[i + 1] == ")":
+                    arith_stack.pop()
+                    i += 2
+                    continue
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
+            break
+        if line[i : i + 3] == "\x24((":
+            arith_stack.append(0)
+            i += 3
+            continue
+        if line[i : i + 2] == "((" and (i == 0 or line[i - 1] in " \t;&|()"):
+            arith_stack.append(0)
+            i += 2
+            continue
+        if ch == "<" and i + 1 < n and line[i + 1] == "<":
+            if i + 2 < n and line[i + 2] == "<":
+                i += 3
+                continue
+            i += 2
+            strip_tab = False
+            if i < n and line[i] == "-":
+                strip_tab = True
+                i += 1
+            while i < n and line[i] in " \t":
+                i += 1
+            buf = []
+            has_delim = False
+            while i < n and line[i] not in " \t;&|()<>":
+                c = line[i]
+                if c in ("'", '"'):
+                    has_delim = True
+                    q = c
+                    i += 1
+                    while i < n and line[i] != q:
+                        buf.append(line[i])
+                        i += 1
+                    if i < n and line[i] == q:
+                        i += 1
+                elif c == "\\" and i + 1 < n:
+                    has_delim = True
+                    buf.append(line[i + 1])
+                    i += 2
+                else:
+                    has_delim = True
+                    buf.append(c)
+                    i += 1
+            if has_delim:
+                heredocs.append(("".join(buf), strip_tab))
+            continue
+        i += 1
+    return heredocs
+
+
+def _extract_prose_slices(non_code):
+    starts = []
+    for pm in PROSE_WRAPPER_RE.finditer(non_code):
+        s = pm.start()
+        while s < len(non_code) and non_code[s] in " \t;&|":
+            s += 1
+        starts.append(s)
+    if not starts:
+        return []
+    slices = []
+    n = len(non_code)
+    n_m = len(starts)
+    idx = 0
+    while idx < n_m:
+        start = starts[idx]
+        next_idx = idx + 1
+        quote = None
+        esc = False
+        i = start
+        cmd_end = n
+        while i < n:
+            if quote is None:
+                while next_idx < n_m and starts[next_idx] < i:
+                    next_idx += 1
+                if next_idx < n_m and i == starts[next_idx]:
+                    cmd_end = i
+                    break
+            ch = non_code[i]
+            if esc:
+                esc = False
+                i += 1
+                continue
+            if ch == "\\" and quote != "'":
+                esc = True
+                i += 1
+                continue
+            if quote is not None:
+                if ch == quote:
+                    quote = None
+                i += 1
+                continue
+            if ch in ('"', "'") and (i == start or non_code[i - 1] in " \t=:"):
+                quote = ch
+                i += 1
+                continue
+            if ch in ";|&":
+                cmd_end = i
+                break
+            i += 1
+        slices.append(non_code[start:cmd_end])
+        while next_idx < n_m and starts[next_idx] < cmd_end:
+            next_idx += 1
+        idx = next_idx
+    return slices
+
+
+def _tokenize_shell(cmd_str):
+    try:
+        sh = shlex.shlex(cmd_str, posix=True, punctuation_chars=";&|")
+        sh.whitespace_split = True
+        return list(sh)
+    except ValueError:
+        return cmd_str.split()
+
+
+def _check_wrapper_command(label, cmd_str, role, errors):
+    toks = _tokenize_shell(cmd_str)
+    cmds = []
+    cur = []
+    for t in toks:
+        if t in SHELL_SEPS:
+            if cur:
+                cmds.append(cur)
+                cur = []
+        else:
+            cur.append(t)
+    if cur:
+        cmds.append(cur)
+
+    for cmd in cmds:
+        i = 0
+        n = len(cmd)
+        while i < n:
+            t = cmd[i]
+            if t == "command":
+                i += 1
+                while i < n:
+                    if cmd[i] == "--":
+                        i += 1
+                        break
+                    if cmd[i] in ("-p", "-v", "-V"):
+                        i += 1
+                        continue
+                    break
+                continue
+            if t == "exec":
+                i += 1
+                while i < n:
+                    if cmd[i] == "--":
+                        i += 1
+                        break
+                    if cmd[i] == "-a" and i + 1 < n:
+                        i += 2
+                        continue
+                    if cmd[i] in ("-c", "-l"):
+                        i += 1
+                        continue
+                    break
+                continue
+            if os.path.basename(t) == "env":
+                i += 1
+                while i < n:
+                    if cmd[i] in ("-i", "-0", "--ignore-environment"):
+                        i += 1
+                    elif cmd[i] in ("-u", "--unset") and i + 1 < n:
+                        i += 2
+                    elif (cmd[i].startswith("-u") and len(cmd[i]) > 2) or cmd[i].startswith("--unset="):
+                        i += 1
+                    elif cmd[i] == "--":
+                        i += 1
+                        break
+                    elif "=" in cmd[i] and not cmd[i].startswith("-"):
+                        i += 1
+                    else:
+                        break
+                continue
+            if "=" in t and not t.startswith("-"):
+                i += 1
+                continue
+            break
+        if i >= n:
+            continue
+        interp = None
+        if cmd[i] in INTERPS:
+            interp = cmd[i]
+            i += 1
+            while i < n:
+                if cmd[i] == "--":
+                    i += 1
+                    break
+                if cmd[i] in SHELL_OPT_WITH_ARG and i + 1 < n:
+                    i += 2
+                    continue
+                if cmd[i] == "-c" and i + 1 < n:
+                    _check_wrapper_command(label, cmd[i + 1], role, errors)
+                    i = n
+                    break
+                if len(cmd[i]) >= 2 and cmd[i][0] in ("-", "+"):
+                    i += 1
+                    continue
+                break
+        if i >= n:
+            continue
+        script_tok = cmd[i]
+        if "agent-cli.sh" not in script_tok:
+            continue
+        if interp is not None and os.path.basename(interp) != "bash":
+            errors.append(f"{label}: wrapper uses {interp!r} instead of 'bash': {cmd_str.strip()[:80]}")
+        if script_tok != "~/.claude/agents/tools/agent-cli.sh":
+            if interp is not None or script_tok not in ("tools/agent-cli.sh", "agent-cli.sh"):
+                errors.append(
+                    f"{label}: wrapper must use portable '~/.claude/agents/tools/agent-cli.sh' (got {script_tok!r})"
+                )
+        j = i + 1
+        while j < n and cmd[j].startswith("-"):
+            j += 1
+        target = cmd[j] if j < n else ""
+        if target and target not in ("<role>", role):
+            errors.append(f"{label}: wrapper binds wrong role {target!r} (expected {role!r})")
+
+
+try:
+    _contract, routes = load_fleet_policy(agents_dir)
+except PolicyError as exc:
+    print(f"policy load failed ({exc.rule}): {exc.message}")
+    sys.exit(1)
+
+errors = []
+
+# Restore repository merge-conflict marker rejection across active text assets (N1, M25).
+conflict_exts = (".sh", ".py", ".tsv", ".md", ".yml", ".yaml", ".json")
+conflict_paths = []
+for fn in sorted(os.listdir(agents_dir)):
+    full = os.path.join(agents_dir, fn)
+    if fn.endswith(".md") and (os.path.islink(full) or os.path.isfile(full)):
+        conflict_paths.append((fn, full))
+for sub in ("config", "hooks", "tools", "scripts", "tests", ".github"):
+    base = os.path.join(agents_dir, sub)
+    if os.path.islink(base):
+        errors.append(f"{sub}: symlinked directory not allowed in conflict scan")
+        continue
+    if not os.path.isdir(base):
+        continue
+    for dp, dns, fns in os.walk(base, followlinks=False):
+        keep_dirs = []
+        for d in sorted(dns):
+            if d == "__pycache__":
+                continue
+            dfull = os.path.join(dp, d)
+            if os.path.islink(dfull):
+                errors.append(f"{os.path.relpath(dfull, agents_dir)}: symlinked directory not allowed in conflict scan")
+                continue
+            keep_dirs.append(d)
+        dns[:] = keep_dirs
+        for fn in sorted(fns):
+            if fn.endswith(conflict_exts):
+                full = os.path.join(dp, fn)
+                conflict_paths.append((os.path.relpath(full, agents_dir), full))
+for rel, full in conflict_paths:
+    if os.path.islink(full):
+        errors.append(f"{rel}: symlink not allowed in conflict scan")
+        continue
+    try:
+        content = _read_regular_utf8(full)
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append(f"{rel}: cannot read for conflict scan: {exc}")
+        continue
+    if CONFLICT_RE.search(content):
+        errors.append(f"{rel}: merge conflict marker detected")
+
+for role, (expected_mode, _chain) in sorted(routes.items()):
+    path = os.path.join(agents_dir, f"{role}.md")
+    if os.path.islink(path) or not os.path.isfile(path):
+        errors.append(f"{role}.md: missing or symlinked file for routed role")
+        continue
+    try:
+        text = _read_regular_utf8(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append(f"{role}.md: cannot read: {exc}")
+        continue
+    canonical_re = re.compile(
+        rf'^[ \t]*bash[ \t]+~/\.claude/agents/tools/agent-cli\.sh[ \t]+{re.escape(role)}[ \t]+"([^"\n]+)"[ \t]*$'
+    )
+    has_expected_call = False
+    fence_char = None
+    fence_len = 0
+    fence_start_line = 0
+    fence_exec = False
+    in_html_comment = False
+    heredoc_queue = []
+    arith_stack = []
+    cont_buf = ""
+    cont_start = 0
+
+    def _flush_logical(lno, logical):
+        global has_expected_call
+        if heredoc_queue:
+            delim, strip_tab = heredoc_queue[0]
+            chk = logical.lstrip("\t") if strip_tab else logical
+            if chk == delim:
+                heredoc_queue.pop(0)
+            return
+        heredoc_queue.extend(_extract_heredocs(logical, arith_stack))
+        cmd_logical = _strip_unquoted_comment(logical)
+        cm = canonical_re.match(cmd_logical)
+        if cm:
+            prompt_body = cm.group(1)
+            if prompt_body.strip() and not prompt_body.lstrip().startswith(("-", "/")):
+                has_expected_call = True
+        if cmd_logical.strip() and WRAPPER_REF_RE.search(cmd_logical):
+            _check_wrapper_command(f"{role}.md:{lno}", cmd_logical, role, errors)
+
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        if fence_char is None:
+            clean_line, in_html_comment = _strip_html_comments_line(raw_line, in_html_comment)
+            om = FENCE_OPEN_RE.match(clean_line)
+            if om:
+                marker = om.group(2)
+                info = om.group(3)
+                # Backtick fence info strings may not contain backticks (CommonMark).
+                if marker[0] != "\x60" or "\x60" not in info:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    fence_start_line = lineno
+                    lang = info.strip().split()[0].lower() if info.strip() else ""
+                    fence_exec = (lang in EXEC_FENCE_LANGS) and (not in_html_comment)
+                    heredoc_queue = []
+                    arith_stack = []
+                    cont_buf = ""
+                    continue
+            # Scan inline backtick spans and unbackticked invocation prose outside fences.
+            for im in INLINE_CODE_RE.finditer(clean_line):
+                span = im.group(1)
+                if WRAPPER_REF_RE.search(span):
+                    _check_wrapper_command(f"{role}.md:{lineno}", span, role, errors)
+            non_code = INLINE_CODE_RE.sub(" ", clean_line)
+            if WRAPPER_REF_RE.search(non_code):
+                for pcmd in _extract_prose_slices(non_code):
+                    _check_wrapper_command(f"{role}.md:{lineno}", pcmd, role, errors)
+        else:
+            close_re = re.compile(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
+            if close_re.match(raw_line):
+                if cont_buf:
+                    _flush_logical(cont_start, cont_buf)
+                    cont_buf = ""
+                fence_char = None
+                fence_len = 0
+                heredoc_queue = []
+                arith_stack = []
+                continue
+            if not fence_exec:
+                continue
+            if heredoc_queue:
+                _flush_logical(lineno, raw_line)
+                continue
+            if _is_line_continuation(raw_line):
+                if not cont_buf:
+                    cont_start = lineno
+                cont_buf += raw_line[:-1]
+            else:
+                if cont_buf:
+                    _flush_logical(cont_start, cont_buf + raw_line)
+                    cont_buf = ""
+                else:
+                    _flush_logical(lineno, raw_line)
+
+    if fence_char is not None:
+        errors.append(f"{role}.md:{fence_start_line}: unclosed code fence")
+    if not has_expected_call:
+        errors.append(f"{role}.md: missing fenced canonical wrapper invocation 'bash ~/.claude/agents/tools/agent-cli.sh {role} \"...\"'")
+
+    exact_backtick_mode = f"\x60access_mode: {expected_mode}\x60"
+    if exact_backtick_mode not in text:
+        errors.append(f"{role}.md: missing '{exact_backtick_mode}'")
+    wrong_modes = sorted({m.group(1) for m in ACCESS_MODE_DECL_RE.finditer(text) if m.group(1) != expected_mode})
+    if wrong_modes:
+        errors.append(f"{role}.md: conflicting access_mode declaration(s) {wrong_modes} (expected {expected_mode!r})")
+
+    for m in VENDOR_MODEL_RE.finditer(text):
+        errors.append(f"{role}.md: hardcoded external model ID {m.group(0)!r} (keep models in config/cli-routes.tsv)")
+
+if errors:
+    for e in errors:
+        print(e)
+    sys.exit(1)
+print(f"checked {len(routes)} routed definitions and {len(conflict_paths)} files for conflict markers")
+PY
+)" || pr_rc=$?
+  if [[ "$pr_rc" -eq 0 ]]; then
+    note "fleet: prompt-route cross-check passed ($pr_out)"
+  else
+    pr_emitted=0
+    while IFS= read -r err_line; do
+      if [[ -n "$err_line" ]]; then
+        fail "fleet: prompt-route: $err_line"
+        pr_emitted=1
+      fi
+    done <<< "$pr_out"
+    if [[ "$pr_emitted" -eq 0 ]]; then
+      fail "fleet: prompt-route cross-check failed (rc=$pr_rc)"
+    fi
   fi
-done
-if [[ -n "$hardcoded_users" ]]; then
-  fail "fleet: hardcoded /Users/<name>/ path found: $(printf '%s' "$hardcoded_users" | tr '\n' ' | ')"
+fi
+
+# F05: forbid machine-specific /Users/<name>/ paths across active definitions, scripts, Python gates, and config (N1: no-follow, nonblocking, bounded).
+f05_out=""
+f05_rc=0
+f05_out="$(python3 -I -B - "$AGENTS_DIR" 2>&1 <<'PY'
+import glob, os, re, stat, sys
+
+agents_dir = sys.argv[1]
+patterns = ("*.md", "hooks/*.sh", "hooks/lib/*.sh", "hooks/lib/py/*.py", "config/*.tsv", "tools/*.sh", "scripts/*.sh")
+pat = re.compile(r"/Users/[A-Za-z0-9_-][A-Za-z0-9._-]*/")
+max_bytes = 1024 * 1024
+errors = []
+seen = set()
+
+for rel_glob in patterns:
+    for path in sorted(glob.glob(os.path.join(glob.escape(agents_dir), rel_glob))):
+        if path in seen:
+            continue
+        seen.add(path)
+        rel = os.path.relpath(path, agents_dir)
+        if os.path.islink(path):
+            errors.append(f"{rel}: symlink not allowed in F05 path scan")
+            continue
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            errors.append(f"{rel}: cannot open for F05 path scan: {exc}")
+            continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                errors.append(f"{rel}: non-regular file not allowed in F05 path scan")
+                continue
+            if st.st_size > max_bytes:
+                errors.append(f"{rel}: exceeds {max_bytes} byte F05 scan limit")
+                continue
+            chunks = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise OSError(f"exceeds {max_bytes} byte F05 scan limit")
+                chunks.append(chunk)
+            text = b"".join(chunks).decode("utf-8", errors="replace")
+        except OSError as exc:
+            errors.append(f"{rel}: F05 path scan read error: {exc}")
+            continue
+        finally:
+            os.close(fd)
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if pat.search(line):
+                errors.append(f"{rel}:{lineno}: hardcoded /Users/<name>/ path")
+
+if not seen:
+    errors.append("F05 path scan matched zero files")
+if errors:
+    for e in errors:
+        print(e)
+    sys.exit(1)
+PY
+)" || f05_rc=$?
+if [[ "$f05_rc" -ne 0 ]]; then
+  fail "fleet: F05 path scan failed: $(printf '%s' "$f05_out" | tr '\n' ' | ')"
 else
   note "fleet: no hardcoded /Users/<name>/ paths in active definitions, scripts, Python gates, or config"
 fi

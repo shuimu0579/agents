@@ -1,4 +1,4 @@
-# agents-ci — validation for the Claude Code agent fleet
+# agents-ci — validation for the Claude Code agent fleet (F22)
 name: agents-ci
 
 on:
@@ -11,8 +11,7 @@ permissions:
   contents: read
 
 jobs:
-  hook-suites:
-    # Runs the enforcement-layer suites, not just frontmatter validation.
+  lint-and-mirror:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -24,84 +23,746 @@ jobs:
           git_status="$(git status --porcelain)" || exit 1
           test -z "$git_status"
 
-      - name: Check hook dependencies
+      - name: Bash syntax check (bash -n)
         run: |
-          for bin in jq python3 bash; do
-            command -v "$bin" >/dev/null 2>&1 || { echo "MISSING: $bin" >&2; exit 1; }
+          set -euo pipefail
+          for f in hooks/*.sh tools/*.sh scripts/*.sh tests/*.sh; do
+            /bin/bash -n "$f"
           done
 
-      # The hooks are registered as ~/.claude/agents/hooks/... because that is where
-      # Claude Code installs this fleet. F05 rejects symlink ancestors, so copy the
-      # checkout physically into the installed layout and run from there.
+      - name: ShellCheck static analysis
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            echo "MISSING: shellcheck" >&2
+            exit 1
+          fi
+          shellcheck -S warning \
+            hooks/*.sh tools/*.sh scripts/*.sh \
+            tests/run_all.sh tests/guardrails.sh \
+            tests/grok-hooks-registration.test.sh tests/hook-e2e.test.sh \
+            tests/p1-bypass.test.sh tests/p3-gate-scope.test.sh \
+            tests/p3-guardrails-quality.test.sh tests/p3-lib-hardening.test.sh \
+            tests/agent-cli.test.sh tests/scripts.test.sh
+          shellcheck -S error tests/hooks.test.sh
+
+      - name: Check trusted Python 3.11+ with tomllib
+        run: |
+          set -euo pipefail
+          found=""
+          for cand in /usr/local/bin/python3 /opt/homebrew/bin/python3 /usr/bin/python3; do
+            if [ -x "$cand" ] && "$cand" -I -B -c 'import tomllib' >/dev/null 2>&1; then
+              found="$cand"
+              break
+            fi
+          done
+          if [ -z "$found" ]; then
+            echo "MISSING: Python 3.11+ (with tomllib) in trusted system path" >&2
+            exit 1
+          fi
+          echo "ok: trusted tomllib python3 = $found"
+          echo "TRUSTED_TOMLLIB_PY=$found" >> "$GITHUB_ENV"
+
+      - name: Python AST parse and lexical-scope static lint (no __pycache__)
+        run: |
+          python3 -I -B - <<'PY'
+          import ast, glob, shutil, subprocess, sys
+
+          files = sorted(glob.glob("hooks/lib/py/*.py") + glob.glob("tests/*.py"))
+          if not files:
+              sys.exit("error: no Python files found")
+          issues = []
+
+          class _Scope:
+              def __init__(self, kind, parent=None):
+                  self.kind = kind
+                  self.parent = parent
+                  self.defs = {}
+                  self.bound_names = set()
+                  self.used = set()
+                  self.closure_used = set()
+                  self.loads = set()
+                  self.globals = set()
+                  self.nonlocals = set()
+                  self.children = []
+                  self.imported_unloaded = {}
+                  self.branch_protected = {}
+                  self.branch_overwritten = {}
+
+              def add_def(self, name, tag, lineno):
+                  if name not in self.defs:
+                      self.defs[name] = (tag, lineno)
+                  self.bound_names.add(name)
+
+          def _collect_target_names(node, out):
+              if isinstance(node, ast.Name):
+                  out.add(node.id)
+              elif isinstance(node, (ast.Tuple, ast.List)):
+                  for elt in node.elts:
+                      _collect_target_names(elt, out)
+              elif isinstance(node, ast.Starred):
+                  _collect_target_names(node.value, out)
+
+          def _collect_pattern_names(pat, out):
+              if hasattr(ast, "MatchAs") and isinstance(pat, ast.MatchAs):
+                  if pat.name:
+                      out.add(pat.name)
+                  if pat.pattern is not None:
+                      _collect_pattern_names(pat.pattern, out)
+              elif hasattr(ast, "MatchStar") and isinstance(pat, ast.MatchStar):
+                  if pat.name:
+                      out.add(pat.name)
+              elif hasattr(ast, "MatchMapping") and isinstance(pat, ast.MatchMapping):
+                  if pat.rest:
+                      out.add(pat.rest)
+                  for p in pat.patterns:
+                      _collect_pattern_names(p, out)
+              elif hasattr(ast, "MatchSequence") and isinstance(pat, ast.MatchSequence):
+                  for p in pat.patterns:
+                      _collect_pattern_names(p, out)
+              elif hasattr(ast, "MatchOr") and isinstance(pat, ast.MatchOr):
+                  for p in pat.patterns:
+                      _collect_pattern_names(p, out)
+              elif hasattr(ast, "MatchClass") and isinstance(pat, ast.MatchClass):
+                  for p in pat.patterns:
+                      _collect_pattern_names(p, out)
+                  for p in pat.kwd_patterns:
+                      _collect_pattern_names(p, out)
+
+          def _collect_scope_bindings(stmts):
+              bound, globs, nonlocs = set(), set(), set()
+
+              def _walk_expr_walrus(node):
+                  if isinstance(node, ast.Lambda):
+                      for d in node.args.defaults:
+                          _walk_expr_walrus(d)
+                      for d in node.args.kw_defaults:
+                          if d is not None:
+                              _walk_expr_walrus(d)
+                      return
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                      return
+                  if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+                      bound.add(node.target.id)
+                  for ch in ast.iter_child_nodes(node):
+                      _walk_expr_walrus(ch)
+
+              def _walk(node):
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                      bound.add(node.name)
+                      for dec in node.decorator_list:
+                          _walk(dec)
+                      for d in node.args.defaults:
+                          _walk(d)
+                      for d in node.args.kw_defaults:
+                          if d is not None:
+                              _walk(d)
+                      for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                          if a.annotation is not None:
+                              _walk(a.annotation)
+                      if node.args.vararg and node.args.vararg.annotation is not None:
+                          _walk(node.args.vararg.annotation)
+                      if node.args.kwarg and node.args.kwarg.annotation is not None:
+                          _walk(node.args.kwarg.annotation)
+                      if node.returns is not None:
+                          _walk(node.returns)
+                      return
+                  if isinstance(node, ast.ClassDef):
+                      bound.add(node.name)
+                      for dec in node.decorator_list:
+                          _walk(dec)
+                      for base in node.bases:
+                          _walk(base)
+                      for kw in node.keywords:
+                          _walk(kw.value)
+                      return
+                  if isinstance(node, ast.Lambda):
+                      for d in node.args.defaults:
+                          _walk(d)
+                      for d in node.args.kw_defaults:
+                          if d is not None:
+                              _walk(d)
+                      return
+                  if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                      _walk_expr_walrus(node)
+                      return
+                  if isinstance(node, ast.Global):
+                      globs.update(node.names)
+                      return
+                  if isinstance(node, ast.Nonlocal):
+                      nonlocs.update(node.names)
+                      return
+                  if isinstance(node, ast.Import):
+                      for a in node.names:
+                          bound.add(a.asname or a.name.split(".")[0])
+                      return
+                  if isinstance(node, ast.ImportFrom):
+                      for a in node.names:
+                          if a.name != "*":
+                              bound.add(a.asname or a.name)
+                      return
+                  if isinstance(node, ast.Assign):
+                      for t in node.targets:
+                          _collect_target_names(t, bound)
+                      _walk(node.value)
+                      return
+                  if isinstance(node, ast.AugAssign):
+                      _collect_target_names(node.target, bound)
+                      _walk(node.value)
+                      return
+                  if isinstance(node, ast.AnnAssign):
+                      if node.value is not None:
+                          _collect_target_names(node.target, bound)
+                          _walk(node.value)
+                      return
+                  if isinstance(node, (ast.For, ast.AsyncFor)):
+                      _collect_target_names(node.target, bound)
+                  elif isinstance(node, (ast.With, ast.AsyncWith)):
+                      for item in node.items:
+                          if item.optional_vars is not None:
+                              _collect_target_names(item.optional_vars, bound)
+                  elif isinstance(node, ast.ExceptHandler):
+                      if node.name:
+                          bound.add(node.name)
+                  elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+                      bound.add(node.target.id)
+                  elif hasattr(ast, "match_case") and isinstance(node, ast.match_case):
+                      _collect_pattern_names(node.pattern, bound)
+                  for child in ast.iter_child_nodes(node):
+                      _walk(child)
+
+              for s in stmts:
+                  _walk(s)
+              return bound - globs - nonlocs, globs, nonlocs
+
+          class _Builder(ast.NodeVisitor):
+              def __init__(self, path):
+                  self.path = path
+                  self.root = _Scope("module", None)
+                  self.cur = self.root
+
+              def _push(self, kind):
+                  sc = _Scope(kind, self.cur)
+                  self.cur.children.append(sc)
+                  self.cur = sc
+                  return sc
+
+              def _visit_args_defaults_and_annots(self, args):
+                  for d in args.defaults:
+                      self.visit(d)
+                  for d in args.kw_defaults:
+                      if d is not None:
+                          self.visit(d)
+                  for a in args.posonlyargs + args.args + args.kwonlyargs:
+                      if a.annotation is not None:
+                          self.visit(a.annotation)
+                  if args.vararg and args.vararg.annotation is not None:
+                      self.visit(args.vararg.annotation)
+                  if args.kwarg and args.kwarg.annotation is not None:
+                      self.visit(args.kwarg.annotation)
+
+              def _register_params(self, args, lineno):
+                  for a in args.posonlyargs + args.args + args.kwonlyargs:
+                      self.cur.add_def(a.arg, "param", getattr(a, "lineno", lineno))
+                  if args.vararg:
+                      self.cur.add_def(args.vararg.arg, "param", getattr(args.vararg, "lineno", lineno))
+                  if args.kwarg:
+                      self.cur.add_def(args.kwarg.arg, "param", getattr(args.kwarg, "lineno", lineno))
+
+              def _mark_load(self, name):
+                  self.cur.loads.add(name)
+                  if name in self.cur.globals:
+                      self.root.imported_unloaded.pop(name, None)
+                      return
+                  if name in self.cur.bound_names and name not in self.cur.nonlocals:
+                      self.cur.imported_unloaded.pop(name, None)
+                      return
+                  sc = self.cur.parent
+                  while sc is not None:
+                      if sc.kind == "class":
+                          sc = sc.parent
+                          continue
+                      if name in sc.bound_names and name not in sc.globals and name not in sc.nonlocals:
+                          sc.imported_unloaded.pop(name, None)
+                          return
+                      sc = sc.parent
+
+              def visit_Module(self, node):
+                  bnames, globs, nonlocs = _collect_scope_bindings(node.body)
+                  self.root.bound_names.update(bnames)
+                  self.root.globals.update(globs)
+                  self.root.nonlocals.update(nonlocs)
+                  for stmt in node.body:
+                      self.visit(stmt)
+
+              def visit_FunctionDef(self, node):
+                  self.cur.add_def(node.name, "def", node.lineno)
+                  for dec in node.decorator_list:
+                      self.visit(dec)
+                  self._visit_args_defaults_and_annots(node.args)
+                  if node.returns is not None:
+                      self.visit(node.returns)
+                  prev = self.cur
+                  self._push("function")
+                  self._register_params(node.args, node.lineno)
+                  bnames, globs, nonlocs = _collect_scope_bindings(node.body)
+                  self.cur.bound_names.update(bnames)
+                  self.cur.globals.update(globs)
+                  self.cur.nonlocals.update(nonlocs)
+                  for stmt in node.body:
+                      self.visit(stmt)
+                  self.cur = prev
+
+              visit_AsyncFunctionDef = visit_FunctionDef
+
+              def visit_ClassDef(self, node):
+                  self.cur.add_def(node.name, "def", node.lineno)
+                  for dec in node.decorator_list:
+                      self.visit(dec)
+                  for base in node.bases:
+                      self.visit(base)
+                  for kw in node.keywords:
+                      self.visit(kw.value)
+                  prev = self.cur
+                  self._push("class")
+                  for stmt in node.body:
+                      self.visit(stmt)
+                  self.cur = prev
+
+              def visit_Lambda(self, node):
+                  self._visit_args_defaults_and_annots(node.args)
+                  prev = self.cur
+                  self._push("lambda")
+                  self._register_params(node.args, node.lineno)
+                  bnames, globs, nonlocs = _collect_scope_bindings([ast.Expr(node.body)])
+                  self.cur.bound_names.update(bnames)
+                  self.cur.globals.update(globs)
+                  self.cur.nonlocals.update(nonlocs)
+                  self.visit(node.body)
+                  self.cur = prev
+
+              def _visit_comp(self, node, elt_nodes):
+                  if node.generators:
+                      self.visit(node.generators[0].iter)
+                  prev = self.cur
+                  self._push("comp")
+                  for idx, gen in enumerate(node.generators):
+                      if idx > 0:
+                          self.visit(gen.iter)
+                      self.visit(gen.target)
+                      for cond in gen.ifs:
+                          self.visit(cond)
+                  for en in elt_nodes:
+                      self.visit(en)
+                  self.cur = prev
+
+              def visit_ListComp(self, node):
+                  self._visit_comp(node, [node.elt])
+
+              def visit_SetComp(self, node):
+                  self._visit_comp(node, [node.elt])
+
+              def visit_GeneratorExp(self, node):
+                  self._visit_comp(node, [node.elt])
+
+              def visit_DictComp(self, node):
+                  self._visit_comp(node, [node.key, node.value])
+
+              def visit_Global(self, node):
+                  self.cur.globals.update(node.names)
+
+              def visit_Nonlocal(self, node):
+                  self.cur.nonlocals.update(node.names)
+
+              def _record_overwrite(self, name, lineno, reason):
+                  if name in self.cur.imported_unloaded:
+                      imp_ln = self.cur.imported_unloaded.pop(name)
+                      if self.cur.branch_protected.get(name) == imp_ln:
+                          self.cur.branch_overwritten[name] = (imp_ln, lineno, reason)
+                      else:
+                          issues.append(
+                              f"{self.path}:{imp_ln}: unused import {name} ({reason} at line {lineno})"
+                          )
+
+              def visit_Import(self, node):
+                  for alias in node.names:
+                      name = alias.asname or alias.name.split(".")[0]
+                      self._record_overwrite(name, node.lineno, "redefined")
+                      self.cur.add_def(name, "import", node.lineno)
+                      if not name.startswith("_"):
+                          self.cur.imported_unloaded[name] = node.lineno
+
+              def visit_ImportFrom(self, node):
+                  for alias in node.names:
+                      if alias.name != "*":
+                          name = alias.asname or alias.name
+                          self._record_overwrite(name, node.lineno, "redefined")
+                          self.cur.add_def(name, "import", node.lineno)
+                          if not name.startswith("_"):
+                              self.cur.imported_unloaded[name] = node.lineno
+
+              def visit_If(self, node):
+                  self.visit(node.test)
+                  saved = dict(self.cur.imported_unloaded)
+                  prev_prot = self.cur.branch_protected
+                  prev_ov = self.cur.branch_overwritten
+                  branch_prot = dict(prev_prot)
+                  branch_prot.update(saved)
+                  self.cur.imported_unloaded = dict(saved)
+                  self.cur.branch_protected = branch_prot
+                  self.cur.branch_overwritten = {}
+                  for stmt in node.body:
+                      self.visit(stmt)
+                  body_imp = dict(self.cur.imported_unloaded)
+                  body_ov = dict(self.cur.branch_overwritten)
+                  self.cur.imported_unloaded = dict(saved)
+                  self.cur.branch_protected = branch_prot
+                  self.cur.branch_overwritten = {}
+                  for stmt in node.orelse:
+                      self.visit(stmt)
+                  else_imp = dict(self.cur.imported_unloaded)
+                  else_ov = dict(self.cur.branch_overwritten)
+                  self.cur.branch_protected = prev_prot
+                  self.cur.branch_overwritten = prev_ov
+                  merged = {}
+                  for k, v in saved.items():
+                      if k in body_ov and k in else_ov:
+                          if prev_prot.get(k) == v:
+                              prev_ov[k] = body_ov[k]
+                          else:
+                              issues.append(
+                                  f"{self.path}:{v}: unused import {k} "
+                                  f"({body_ov[k][2]} in all branches at lines {body_ov[k][1]}, {else_ov[k][1]})"
+                              )
+                      elif (k in body_imp or k in body_ov) and (k in else_imp or k in else_ov):
+                          merged[k] = v
+                  for k, v in body_imp.items():
+                      if saved.get(k) != v:
+                          merged[k] = v
+                  for k, v in else_imp.items():
+                      if saved.get(k) != v and k not in merged:
+                          merged[k] = v
+                  self.cur.imported_unloaded = merged
+
+              def visit_Try(self, node):
+                  saved = dict(self.cur.imported_unloaded)
+                  prev_prot = self.cur.branch_protected
+                  prev_ov = self.cur.branch_overwritten
+                  branch_prot = dict(prev_prot)
+                  branch_prot.update(saved)
+                  self.cur.imported_unloaded = dict(saved)
+                  self.cur.branch_protected = branch_prot
+                  self.cur.branch_overwritten = {}
+                  for stmt in node.body:
+                      self.visit(stmt)
+                  body_imp = dict(self.cur.imported_unloaded)
+                  body_ov = dict(self.cur.branch_overwritten)
+                  handler_paths = []
+                  for h in node.handlers:
+                      self.cur.imported_unloaded = dict(saved)
+                      self.cur.branch_protected = branch_prot
+                      self.cur.branch_overwritten = {}
+                      self.visit(h)
+                      handler_paths.append((dict(self.cur.imported_unloaded), dict(self.cur.branch_overwritten)))
+                  self.cur.imported_unloaded = dict(body_imp)
+                  self.cur.branch_protected = branch_prot
+                  self.cur.branch_overwritten = dict(body_ov)
+                  for stmt in node.orelse:
+                      self.visit(stmt)
+                  normal_imp = dict(self.cur.imported_unloaded)
+                  normal_ov = dict(self.cur.branch_overwritten)
+                  self.cur.branch_protected = prev_prot
+                  self.cur.branch_overwritten = prev_ov
+                  branches = [(normal_imp, normal_ov), *handler_paths]
+                  merged = {}
+                  for k, v in saved.items():
+                      if all(k in br_ov for _br_imp, br_ov in branches):
+                          if prev_prot.get(k) == v:
+                              prev_ov[k] = branches[0][1][k]
+                          else:
+                              lines = ", ".join(str(br_ov[k][1]) for _br_imp, br_ov in branches)
+                              issues.append(
+                                  f"{self.path}:{v}: unused import {k} "
+                                  f"({branches[0][1][k][2]} in all branches at lines {lines})"
+                              )
+                      elif all(k in br_imp or k in br_ov for br_imp, br_ov in branches):
+                          merged[k] = v
+                  for br_imp, _br_ov in branches:
+                      for k, v in br_imp.items():
+                          if saved.get(k) != v and k not in merged:
+                              merged[k] = v
+                  self.cur.imported_unloaded = merged
+                  for stmt in node.finalbody:
+                      self.visit(stmt)
+
+              def visit_Assign(self, node):
+                  self.visit(node.value)
+                  for target in node.targets:
+                      self.visit(target)
+
+              def visit_AnnAssign(self, node):
+                  if node.value is not None:
+                      self.visit(node.value)
+                  if node.annotation is not None:
+                      self.visit(node.annotation)
+                  if node.value is not None:
+                      self.visit(node.target)
+                  elif isinstance(node.target, ast.Name):
+                      if node.target.id in ("l", "O", "I"):
+                          issues.append(f"{self.path}:{node.lineno}: ambiguous variable name {node.target.id}")
+                  else:
+                      self.visit(node.target)
+
+              def visit_AugAssign(self, node):
+                  self.visit(node.value)
+                  if isinstance(node.target, ast.Name):
+                      self._mark_load(node.target.id)
+                  self.visit(node.target)
+
+              def visit_NamedExpr(self, node):
+                  self.visit(node.value)
+                  target_sc = self.cur
+                  while target_sc.kind == "comp" and target_sc.parent is not None:
+                      target_sc = target_sc.parent
+                  if isinstance(node.target, ast.Name):
+                      if node.target.id in ("l", "O", "I"):
+                          issues.append(f"{self.path}:{node.lineno}: ambiguous variable name {node.target.id}")
+                      target_sc.add_def(node.target.id, "local", node.lineno)
+
+              def visit_ExceptHandler(self, node):
+                  if node.type is None:
+                      issues.append(f"{self.path}:{node.lineno}: bare except")
+                  if node.name:
+                      self.cur.add_def(node.name, "local", node.lineno)
+                  self.generic_visit(node)
+
+              def visit_MatchAs(self, node):
+                  if node.name:
+                      if node.name in ("l", "O", "I"):
+                          issues.append(f"{self.path}:{node.lineno}: ambiguous variable name {node.name}")
+                      self.cur.add_def(node.name, "local", node.lineno)
+                  self.generic_visit(node)
+
+              def visit_MatchStar(self, node):
+                  if node.name:
+                      if node.name in ("l", "O", "I"):
+                          issues.append(f"{self.path}:{node.lineno}: ambiguous variable name {node.name}")
+                      self.cur.add_def(node.name, "local", node.lineno)
+
+              def visit_MatchMapping(self, node):
+                  if node.rest:
+                      if node.rest in ("l", "O", "I"):
+                          issues.append(f"{self.path}:{node.lineno}: ambiguous variable name {node.rest}")
+                      self.cur.add_def(node.rest, "local", node.lineno)
+                  self.generic_visit(node)
+
+              def visit_Name(self, node):
+                  if isinstance(node.ctx, ast.Store):
+                      if node.id in ("l", "O", "I"):
+                          issues.append(f"{self.path}:{node.lineno}: ambiguous variable name {node.id}")
+                      self._record_overwrite(node.id, node.lineno, "overwritten")
+                      self.cur.add_def(node.id, "local", node.lineno)
+                  elif isinstance(node.ctx, ast.Load):
+                      self._mark_load(node.id)
+
+              def visit_Compare(self, node):
+                  operands = [node.left, *node.comparators]
+                  for left, op, right in zip(operands, node.ops, operands[1:]):
+                      if isinstance(op, (ast.Eq, ast.NotEq)):
+                          for side in (left, right):
+                              if isinstance(side, ast.Constant) and (
+                                  side.value is None or isinstance(side.value, bool)
+                              ):
+                                  issues.append(
+                                      f"{self.path}:{node.lineno}: comparison to singleton {side.value!r} with ==/!="
+                                  )
+                  self.generic_visit(node)
+
+          for p in files:
+              with open(p, encoding="utf-8") as fh:
+                  src = fh.read()
+              tree = ast.parse(src, filename=p)
+              compile(tree, p, "exec")
+              b = _Builder(p)
+              b.visit(tree)
+
+              def _resolve(sc):
+                  for name in sc.nonlocals:
+                      cur = sc.parent
+                      while cur is not None:
+                          if cur.kind == "class":
+                              cur = cur.parent
+                              continue
+                          if name in cur.defs and name not in cur.globals and name not in cur.nonlocals:
+                              cur.used.add(name)
+                              break
+                          cur = cur.parent
+                  for name in sc.globals:
+                      if name in b.root.defs:
+                          b.root.used.add(name)
+                          if sc is not b.root:
+                              b.root.closure_used.add(name)
+                  for name in sc.loads:
+                      if name in sc.globals:
+                          if name in b.root.defs:
+                              b.root.used.add(name)
+                              if sc is not b.root:
+                                  b.root.closure_used.add(name)
+                          continue
+                      if name in sc.defs and name not in sc.nonlocals:
+                          sc.used.add(name)
+                          continue
+                      cur = sc.parent
+                      while cur is not None:
+                          if cur.kind == "class":
+                              cur = cur.parent
+                              continue
+                          if name in cur.defs and name not in cur.globals and name not in cur.nonlocals:
+                              cur.used.add(name)
+                              cur.closure_used.add(name)
+                              break
+                          cur = cur.parent
+                  for ch in sc.children:
+                      _resolve(ch)
+
+              def _check_unused(sc):
+                  if sc.kind == "module":
+                      for name, (tag, ln) in sc.defs.items():
+                          if tag == "import" and not name.startswith("_") and name not in sc.used:
+                              issues.append(f"{p}:{ln}: unused import {name}")
+                  elif sc.kind in ("function", "lambda"):
+                      for name, (tag, ln) in sc.defs.items():
+                          if name.startswith("_") or name in sc.globals or name in sc.nonlocals:
+                              continue
+                          if tag == "import" and name not in sc.used:
+                              issues.append(f"{p}:{ln}: unused import {name}")
+                          elif tag == "local" and name not in sc.used:
+                              issues.append(f"{p}:{ln}: unused local {name}")
+                  if sc.kind in ("module", "function", "lambda"):
+                      for name, ln in sc.imported_unloaded.items():
+                          if name.startswith("_") or name in sc.globals or name in sc.nonlocals:
+                              continue
+                          if name in sc.used and name not in sc.closure_used:
+                              issues.append(f"{p}:{ln}: unused import {name}")
+                  for ch in sc.children:
+                      _check_unused(ch)
+
+              _resolve(b.root)
+              _check_unused(b.root)
+
+          if issues:
+              for item in issues:
+                  print(f"FAIL: {item}", file=sys.stderr)
+              sys.exit(1)
+          # Avoid unpinned third-party ruff-action downloads (G01); run ruff when preinstalled.
+          ruff_bin = shutil.which("ruff")
+          if ruff_bin:
+              subprocess.run([ruff_bin, "check", "--select", "E4,E7,E9,F", *files], check=True)
+          else:
+              print("NOTE: ruff not preinstalled on runner; lexical-scope AST lint passed")
+          print(f"ok: validated {len(files)} Python file(s)")
+          PY
+
+      - name: Policy cross-table and strict guardrails
+        run: |
+          python3 -I -B hooks/lib/py/policy.py --check .
+          /bin/bash tests/guardrails.sh --strict
+
+      - name: Render Codex mirrors and verify TOML + sandbox_mode (F27)
+        run: |
+          set -euo pipefail
+          mirror_dir="$RUNNER_TEMP/codex-agents"
+          CODEX_AGENTS_DIR="$mirror_dir" /bin/bash scripts/sync-codex-mirror.sh
+          CODEX_AGENTS_DIR="$mirror_dir" /bin/bash scripts/sync-codex-mirror.sh --check
+          "$TRUSTED_TOMLLIB_PY" -I -B - "$mirror_dir" <<'PY'
+          import pathlib, sys, tomllib
+          d = pathlib.Path(sys.argv[1])
+          for role in ("mark", "octavion", "atia"):
+              raw = (d / f"{role}.toml").read_bytes()
+              assert raw.split(b"\n", 1)[0] == b"# managed-by: sync-codex-mirror.sh v2"
+              doc = tomllib.loads(raw.decode("utf-8"))
+              assert set(doc) == {"name", "description", "sandbox_mode", "developer_instructions"}, role
+              assert doc["sandbox_mode"] == "read-only", role
+          for role in ("anthory", "posca", "vorenus"):
+              raw = (d / f"{role}.toml").read_bytes()
+              assert raw.split(b"\n", 1)[0] == b"# managed-by: sync-codex-mirror.sh v2"
+              doc = tomllib.loads(raw.decode("utf-8"))
+              assert set(doc) == {"name", "description", "developer_instructions"}, role
+              assert "sandbox_mode" not in doc, role
+          print("ok: 6 Codex mirrors parsed cleanly with F27 sandbox_mode rules")
+          PY
+
+      - name: Clean checkout post-check (no __pycache__ or drift)
+        run: |
+          git_status="$(git status --porcelain)" || exit 1
+          test -z "$git_status"
+          test -z "$(find . -name '__pycache__' -print -quit)"
+
+  hook-suites:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Clean checkout invariant
+        run: |
+          git_status="$(git status --porcelain)" || exit 1
+          test -z "$git_status"
+
+      - name: Check hook dependencies, trusted tomllib Python, and Bash version
+        run: |
+          set -euo pipefail
+          for bin in jq python3; do
+            command -v "$bin" >/dev/null 2>&1 || { echo "MISSING: $bin" >&2; exit 1; }
+          done
+          /bin/bash --version | head -n 1
+          jq --version
+          python3 --version
+          found=""
+          for cand in /usr/local/bin/python3 /opt/homebrew/bin/python3 /usr/bin/python3; do
+            if [ -x "$cand" ] && "$cand" -I -B -c 'import tomllib' >/dev/null 2>&1; then
+              found="$cand"
+              break
+            fi
+          done
+          if [ -z "$found" ]; then
+            echo "MISSING: Python 3.11+ (with tomllib) in trusted system path" >&2
+            exit 1
+          fi
+          echo "ok: trusted tomllib python3 = $found"
+          echo "TRUSTED_TOMLLIB_PY=$found" >> "$GITHUB_ENV"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            /bin/bash --version | head -n 1 | grep -q 'version 3\.2\.'
+          fi
+
+      - name: Run enforcement suites (checkout mode)
+        run: |
+          set -euo pipefail
+          /bin/bash tests/run_all.sh
+          git_status="$(git status --porcelain)" || exit 1
+          test -z "$git_status"
+
+      # F05 rejects symlink ancestors, so copy the checkout physically into the
+      # installed layout and run installed-mode checks against tests/fixtures/settings.json.
       - name: Copy checkout physically into the installed layout
         run: |
+          set -euo pipefail
           mkdir -p "$HOME/.claude"
           rm -rf "$HOME/.claude/agents"
           cp -R "$GITHUB_WORKSPACE" "$HOME/.claude/agents"
+          cp "$GITHUB_WORKSPACE/tests/fixtures/settings.json" "$HOME/.claude/settings.json"
 
-      - name: Run enforcement suites
-        run: cd "$HOME/.claude/agents" && bash tests/run_all.sh
+      - name: Run enforcement suites (installed layout mode)
+        run: cd "$HOME/.claude/agents" && FLEET_TEST_INSTALLED=1 /bin/bash tests/run_all.sh
 
-  guardrails:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-        with:
-          persist-credentials: false
-
-      - name: Clean checkout invariant
+      - name: Verify Codex mirror sync on ${{ matrix.os }}
         run: |
-          git_status="$(git status --porcelain)" || exit 1
-          test -z "$git_status"
-
-      - name: Validate agent definitions
-        run: |
-          python3 - <<'PY'
-          import pathlib
-          import re
-          import sys
-
-          root = pathlib.Path(".")
-          agents = sorted(p for p in root.glob("*.md") if p.name != "AGENTS.md")
-          if not agents:
-              sys.exit("error: no agent *.md files found at repo root")
-
-          conflict_re = re.compile(r"^(<<<<<<<|=======|>>>>>>>)", re.MULTILINE)
-          errors = []
-
-          for path in agents:
-              text = path.read_text(encoding="utf-8")
-              if conflict_re.search(text):
-                  errors.append(f"{path.name}: merge conflict marker detected")
-              m = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
-              if not m:
-                  errors.append(f"{path.name}: missing YAML frontmatter")
-                  continue
-              fm = m.group(1)
-              name_m = re.search(r"^name:\s*(\S+)\s*$", fm, re.MULTILINE)
-              if not name_m or name_m.group(1) != path.stem:
-                  errors.append(f"{path.name}: frontmatter name must match filename stem '{path.stem}'")
-              desc_m = re.search(r"^description:\s*(.*)$", fm, re.MULTILINE)
-              if not desc_m:
-                  errors.append(f"{path.name}: missing frontmatter description")
-              else:
-                  inline = desc_m.group(1).strip()
-                  if inline in ("", ">", "|", ">-", "|-"):
-                      block_lines = []
-                      for line in fm[desc_m.end():].splitlines():
-                          if not line.strip():
-                              continue
-                          if line.startswith((" ", "\t")):
-                              block_lines.append(line.strip())
-                          else:
-                              break
-                      if not block_lines:
-                          errors.append(f"{path.name}: empty frontmatter description")
-
-          if errors:
-              for e in errors:
-                  print(f"FAIL: {e}", file=sys.stderr)
-              sys.exit(1)
-
-          print(f"ok: validated {len(agents)} agent definitions: {', '.join(p.stem for p in agents)}")
-          PY
+          set -euo pipefail
+          mirror_dir="$RUNNER_TEMP/codex-agents-${{ matrix.os }}"
+          CODEX_AGENTS_DIR="$mirror_dir" /bin/bash scripts/sync-codex-mirror.sh
+          CODEX_AGENTS_DIR="$mirror_dir" /bin/bash scripts/sync-codex-mirror.sh --check

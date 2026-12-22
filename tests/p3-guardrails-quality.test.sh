@@ -95,10 +95,12 @@ finally:
 PY
 }
 
+TEST_BASH="${RUNNER_BASH:-${BASH:-/bin/bash}}"
+
 run_isolated_gate() {
   env -i PATH="$PATH" HOME="$FAKE_HOME" TMPDIR="$TMPD" \
     OUTPUT_CONTRACT="${1:-$WORK/docs/agent-output-contract.md}" \
-    bash "$WORK/tests/guardrails.sh" --strict 2>&1
+    "$TEST_BASH" "$WORK/tests/guardrails.sh" --strict 2>&1
 }
 
 assert_gate_rejects() {
@@ -230,10 +232,451 @@ assert_gate_rejects "#32 empty folded description block is rejected" \
   "missing or empty required frontmatter field 'description'"
 restore mark.md
 
+# --- #33a: F31 wrong bound role in fenced wrapper invocation ---
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark \""
+assert old in s, "expected canonical mark wrapper invocation"
+s = s.replace(old, "bash ~/.claude/agents/tools/agent-cli.sh atia \"", 1)
+'
+assert_gate_rejects "#33a wrong fenced wrapper role is rejected by prompt-route cross-check" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+
+# --- #33a2: F31 commented-out canonical wrapper invocation ---
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark \""
+assert old in s, "expected canonical mark wrapper invocation"
+s = s.replace(old, "# " + old, 1)
+'
+assert_gate_rejects "#33a2 commented-out wrapper invocation is rejected by prompt-route cross-check" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+
+# --- #33b: F31 conflicting plain-text access_mode while keeping valid backtick declaration ---
+protect mark.md
+safe_mutate mark.md '
+assert "`access_mode: readonly`" in s, "expected access_mode: readonly in mark.md"
+s = s + "\naccess_mode: full\n"
+'
+assert_gate_rejects "#33b conflicting plain-text access_mode is rejected (valid declaration kept)" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "conflicting access_mode"
+restore mark.md
+
+# --- #33c: F31 hardcoded external vendor model ID in active role markdown ---
+protect mark.md
+safe_mutate mark.md '
+s = s + "\nNote: hardcoded gemini-helium-xhigh must fail.\n"
+'
+assert_gate_rejects "#33c hardcoded external model ID in mark.md is rejected by prompt-route cross-check" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "gemini-helium-xhigh"
+restore mark.md
+
+# --- #33c2: F31 vendor model ID directly surrounded by Chinese characters ---
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n使用gemini-helium-xhigh执行\n"
+'
+assert_gate_rejects "#33c2 Chinese-adjacent external model ID is rejected by prompt-route cross-check" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "gemini-helium-xhigh"
+restore mark.md
+
+# --- #33a3: F31 HTML-comment-wrapped canonical wrapper fence ---
+protect mark.md
+safe_mutate mark.md '
+old = "```bash\nbash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected fenced mark wrapper call"
+s = s.replace(old, "<!--\n" + old, 1) + "\n-->\n"
+'
+assert_gate_rejects "#33a3 HTML-comment-wrapped canonical fence is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+
+# --- #33a4: F31 heredoc-wrapped canonical wrapper call ---
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "cat <<EOF\n" + old, 1).replace("\"\n```", "\"\nEOF\n```", 1)
+'
+assert_gate_rejects "#33a4 heredoc-wrapped canonical call is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+
+# --- #33a5: F31 whitespace-only prompt in canonical call ---
+protect mark.md
+safe_mutate mark.md '
+import re
+s, n = re.subn(r"(bash ~/\.claude/agents/tools/agent-cli\.sh mark )\"[^\"]+\"", "\\1\"   \"", s, count=1)
+assert n == 1, "expected canonical mark prompt"
+assert "bash ~/.claude/agents/tools/agent-cli.sh mark \"   \"" in s, "mutation did not produce literal quotes"
+'
+assert_gate_rejects "#33a5 whitespace-only canonical prompt is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+
+# --- #33a6: F31 shell line-continuation wrong role ---
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\nbash ~/.claude/agents/tools/agent-cli.sh \\\n  atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a6 shell line-continuation wrong role is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+
+# --- #33a7: F31 env X=1 sh wrapper invocation ---
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\nenv X=1 sh ~/.claude/agents/tools/agent-cli.sh mark \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a7 env X=1 sh wrapper invocation is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "instead of 'bash'"
+restore mark.md
+
+# --- #33a8: M1 quoted hyphenated heredoc & indented false terminator ---
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "cat <<\x27END-TEXT\x27\n" + old, 1).replace("\"\n```", "\"\nEND-TEXT\n```", 1)
+'
+assert_gate_rejects "#33a8a quoted hyphenated heredoc canonical call is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "cat <<EOF\n  EOF\n" + old, 1).replace("\"\n```", "\"\nEOF\n```", 1)
+'
+assert_gate_rejects "#33a8b indented false heredoc terminator is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+
+# --- #33a9: M2 --require-readonly wrong role, split filename continuation, sh -e ---
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\nbash ~/.claude/agents/tools/agent-cli.sh --require-readonly atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a9a --require-readonly wrong role is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\nbash ~/.claude/agents/tools/agent-\\\ncli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a9b split wrapper filename across continuation is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\nsh -e ~/.claude/agents/tools/agent-cli.sh mark \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a9c sh -e wrapper invocation is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "instead of 'bash'"
+restore mark.md
+
+# --- #33a10: R2-6/M1/M2 command --, /usr/bin/env, prose, comment/quoted heredocs, multiple heredocs ---
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\ncommand -- sh ~/.claude/agents/tools/agent-cli.sh mark \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10a command -- sh wrapper invocation is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "instead of 'bash'"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\n/usr/bin/env X=1 bash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10b /usr/bin/env wrapper wrong role is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\nRun bash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n"
+'
+assert_gate_rejects "#33a10c prose wrapper wrong role is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\n# <<EOF\nbash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10d commented <<EOF does not suppress following wrapper check" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\necho \"<<EOF\"\nbash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10e quoted <<EOF does not suppress following wrapper check" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "cat <<EOF1; cat <<EOF2\nbody\nEOF1\n" + old, 1).replace("\"\n```", "\"\nEOF2\n```", 1)
+'
+assert_gate_rejects "#33a10f second of two heredocs hides canonical call" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\n# comment \\\nbash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10g comment ending in backslash does not swallow wrong-role call" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\necho ok \\\\\nbash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10h even trailing backslashes do not join wrong-role call" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "echo \"<<EOF\"\n" + old, 1)
+'
+if run_isolated_gate >/dev/null; then
+  ok "#33a10i quoted <<EOF does not reject following valid canonical call"
+else
+  bad "#33a10i quoted <<EOF falsely rejected following valid canonical call"
+fi
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "cat <<\x27\x27\n" + old, 1).replace("\"\n```", "\"\n\n```", 1)
+'
+assert_gate_rejects "#33a10j empty quoted heredoc hides canonical call" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "echo $((1 << 2))\n" + old, 1)
+'
+if run_isolated_gate >/dev/null; then
+  ok "#33a10k arithmetic left shift does not create phantom heredoc"
+else
+  bad "#33a10k arithmetic left shift falsely rejected valid canonical call"
+fi
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\nUse the command below: bash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n"
+'
+assert_gate_rejects "#33a10l introductory prose command below does not bypass wrapper check" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\nenv -uHOME bash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10m1 env -uHOME attached flag wrong role is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\nenv --unset=HOME bash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10m2 env --unset=HOME attached flag wrong role is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\nRun bash ~/.claude/agents/tools/agent-cli.sh mark \"Compare with bash ~/.claude/agents/tools/agent-cli.sh atia\"\n"
+'
+if run_isolated_gate >/dev/null; then
+  ok "#33a10n quoted prompt mentioning another wrapper is accepted"
+else
+  bad "#33a10n quoted prompt mentioning another wrapper was falsely rejected"
+fi
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n```bash\necho $((\n  1 << 2\n))\nbash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n```\n"
+'
+assert_gate_rejects "#33a10o multiline arithmetic shift does not swallow wrong-role call" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+old = "bash ~/.claude/agents/tools/agent-cli.sh mark"
+assert old in s, "expected canonical mark wrapper call"
+s = s.replace(old, "echo $(( ((1 + 2) + 3) )) && cat <<EOF\n" + old, 1).replace("\"\n```", "\"\nEOF\n```", 1)
+'
+assert_gate_rejects "#33a10p nested arithmetic parens do not suppress following real heredoc" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "missing fenced canonical wrapper invocation"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\nRun bash ~/.claude/agents/tools/agent-cli.sh mark \"ok\";bash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n"
+'
+assert_gate_rejects "#33a10q1 no-space semicolon prose wrong-role call is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\nRun bash ~/.claude/agents/tools/agent-cli.sh mark \"ok\"&&bash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n"
+'
+assert_gate_rejects "#33a10q2 no-space && prose wrong-role call is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\nRun bash ~/.claude/agents/tools/agent-cli.sh mark \"see bash ~/.claude/agents/tools/agent-cli.sh atia\";bash ~/.claude/agents/tools/agent-cli.sh atia \"hi\"\n"
+'
+assert_gate_rejects "#33a10r quoted mention followed by ;wrong-role call is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "binds wrong role"
+restore mark.md
+
+# --- #33b2: F31 Chinese-adjacent quoted & backtick access_mode conflict ---
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n设置access_mode: \"full\"\n"
+'
+assert_gate_rejects "#33b2 Chinese-adjacent quoted access_mode conflict is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "conflicting access_mode"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\naccess_mode: `full`\n"
+'
+assert_gate_rejects "#33b3 backtick-quoted access_mode conflict is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "conflicting access_mode"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n\"access_mode\": \"full\"\n"
+'
+assert_gate_rejects "#33b4a quoted access_mode key conflict is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "conflicting access_mode"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n`access_mode`: `full`\n"
+'
+assert_gate_rejects "#33b4b markdown-formatted access_mode key conflict is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "conflicting access_mode"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n**access_mode:** full\n"
+'
+assert_gate_rejects "#33b5 bold access_mode with trailing colon conflict is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "conflicting access_mode"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\naccess_mode: _readonly_\n"
+'
+if run_isolated_gate >/dev/null; then
+  ok "#33b6a italic _readonly_ is normalized and accepted"
+else
+  bad "#33b6a italic _readonly_ was falsely rejected"
+fi
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\naccess_mode: __readonly__\n"
+'
+if run_isolated_gate >/dev/null; then
+  ok "#33b6b bold __readonly__ is normalized and accepted"
+else
+  bad "#33b6b bold __readonly__ was falsely rejected"
+fi
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\naccess_mode: _full_\n"
+'
+assert_gate_rejects "#33b6c italic _full_ conflict is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "conflicting access_mode"
+restore mark.md
+
+# --- #33c3: F31 claude-3-5-sonnet model ID rejected; gemini-project/gemini-cli allowed ---
+protect mark.md
+safe_mutate mark.md '
+s = s + "\nUse claude-3-5-sonnet-20241022\n"
+'
+assert_gate_rejects "#33c3 claude-3-5-sonnet model ID is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "claude-3-5-sonnet-20241022"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\nSee gemini-project and gemini-cli docs.\n"
+'
+if run_isolated_gate >/dev/null; then
+  ok "#33c4 non-model gemini-project and gemini-cli terms are accepted"
+else
+  bad "#33c4 non-model gemini-project/gemini-cli terms were falsely rejected"
+fi
+restore mark.md
+
+# --- #33c5: M5 grok-code-fast-1 & gpt-oss-120b rejected; R2-6 prompt mentioning agent-cli.sh accepted ---
+protect mark.md
+safe_mutate mark.md '
+s = s + "\nUse grok-code-fast-1\n"
+'
+assert_gate_rejects "#33c5a grok-code-fast-1 model ID is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "grok-code-fast-1"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+s = s + "\nUse gpt-oss-120b\n"
+'
+assert_gate_rejects "#33c5b gpt-oss-120b model ID is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "gpt-oss-120b"
+restore mark.md
+protect mark.md
+safe_mutate mark.md '
+import re
+s, n = re.subn(r"(bash ~/\.claude/agents/tools/agent-cli\.sh mark )\"[^\"]+\"", "\\1\"Please review agent-cli.sh examples\"", s, count=1)
+assert n == 1, "expected canonical mark prompt"
+'
+if run_isolated_gate >/dev/null; then
+  ok "#33c6 prompt mentioning agent-cli.sh is accepted (R2-6)"
+else
+  bad "#33c6 prompt mentioning agent-cli.sh was falsely rejected"
+fi
+restore mark.md
+
+# --- #34: merge conflict marker detection ---
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n<<<<<<< HEAD\nconflict\n=======\n>>>>>>> main\n"
+'
+assert_gate_rejects "#34 merge conflict marker in mark.md is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "merge conflict marker"
+restore mark.md
+
+# --- #34b: 8-char merge conflict marker detection ---
+protect mark.md
+safe_mutate mark.md '
+s = s + "\n<<<<<<<< HEAD\nconflict\n========\n>>>>>>>> main\n"
+'
+assert_gate_rejects "#34b 8-char merge conflict marker in mark.md is rejected" \
+  "prompt-route: mark.md" "$WORK/docs/agent-output-contract.md" "merge conflict marker"
+restore mark.md
+
+# --- #34c: symlinked file in scripts/ rejected without dereferencing (N1) ---
+ln -s /dev/null "$WORK/scripts/_probe_link.sh" || exit 2
+assert_gate_rejects "#34c symlinked file in scripts/ is rejected without dereferencing" \
+  "scripts/_probe_link.sh" "$WORK/docs/agent-output-contract.md" "symlink not allowed"
+rm -f -- "$WORK/scripts/_probe_link.sh"
+
 # --- positive control: both isolated copy and real tree must pass ---
 pos_iso_rc=0; pos_real_rc=0
 run_isolated_gate >/dev/null || pos_iso_rc=$?
-bash "$REPO_ROOT/tests/guardrails.sh" --strict >/dev/null 2>&1 || pos_real_rc=$?
+"$TEST_BASH" "$REPO_ROOT/tests/guardrails.sh" --strict >/dev/null 2>&1 || pos_real_rc=$?
 if [[ "$pos_iso_rc" -eq 0 && "$pos_real_rc" -eq 0 ]]; then
   ok "positive control: isolated copy and real tree pass the gate"
 else

@@ -12,8 +12,9 @@ registration to be present.
 |---|---|---|
 | Bash (macOS ships 3.2 — the hooks target it) | everything | nothing runs |
 | `jq` | optional deny-JSON formatting & test-suite dependency | runtime gates use `python3 -I` natively; `tests/` requires `jq` |
-| `python3` | single-process Bash/Write gates (`hooks/lib/py/*.py`), `policy.py`, and `tools/agent-cli.sh` (`cli_dispatch.py`) | gates and CLI dispatcher fail closed (no permissive `jq` fallback) |
-| Hook registration in `~/.claude/settings.json` | Claude, both PreToolUse gates | **agents are unconstrained and every suite still passes** |
+| `python3` | single-process Bash/Write gates (`hooks/lib/py/*.py`), `policy.py`, and `tools/agent-cli.sh` (`cli_dispatch.py`); `sync-codex-mirror.sh` and `tests/scripts.test.sh` require Python 3.11+ (`tomllib`) in `/usr/local/bin/python3`, `/opt/homebrew/bin/python3`, or `/usr/bin/python3` | gates and CLI dispatcher fail closed (no permissive `jq` fallback) |
+| Writable `$HOME/.cache` | offline CLI shim tests (`hooks.test.sh`, `cli_dispatch_test.py`, `agent-cli.test.sh`, `scripts.test.sh`) | positive shims cannot live under `/tmp` because `cli_dispatch.py` forbids `/tmp` |
+| Hook registration in `~/.claude/settings.json` | Claude, both PreToolUse gates | **agents are unconstrained; standalone checkouts validate only the repo fixture (skipping host settings), running inside `~/.claude/agents` checks `~/.claude/settings.json` when present (or `SKIP` if absent), and `FLEET_TEST_INSTALLED=1` strictly fails when host settings are missing, overridden, or unregistered** |
 | Hook registration in `~/.claude/settings.json` (Grok reads it through its Claude compatibility layer; a native `~/.grok/hooks/agent-gates.json` is optional) | Grok 2.0.15+; verify with `grok inspect --json` | same: unregistered hooks constrain nothing |
 | Codex + a current `~/.codex/agents/*.toml` mirror | Codex-side dispatch | Codex runs a stale agent definition |
 | Playwright (optional) | project test runs, not a fleet role | a project that uses Playwright supplies its own runner; the fleet has no dedicated E2E agent |
@@ -31,7 +32,7 @@ The version is pinned exactly, but `npx` fetches at run time and gives no integr
 pinning for the package or its transitive dependencies, and `-y` installs without
 prompting (audit #35).
 
-This is **not** fixed by hand-editing the file. `cc-suite:update` owns that entry — it
+This is **not** fixed by hand-editing the file. (Historical audit records referenced by `#21`/`#22`/`#35` are preserved in git history at `eeeeb3b:.cc-suite/audits/`.) `cc-suite:update` owns that entry — it
 re-renders the cc-suite-managed parts of `.codex/config.toml` and re-pins
 claude-octopus — so a local edit pointing at a lockfile-installed binary is reverted the
 next time that command runs. A durable fix belongs upstream in cc-suite, as a lockfile
@@ -59,9 +60,15 @@ and the check exits 127 when one is missing. Run it when a route is in use, and
 after any CLI upgrade — a stale pin makes the route fail closed rather than trust
 new bytes. `pin-clis.sh` is main-session-only; agents cannot run it.
 
-Registration and dependency presence are the two failure modes the test suites cannot
-catch on their own: an unregistered hook leaves every suite green while constraining
-nothing. The hooks accept `agent_type` or `subagentType`, and `tool_input` or
+Registration and dependency presence are the two failure modes standalone checkouts
+cannot catch on their own: when run outside `~/.claude/agents`, default `tests/run_all.sh`
+validates only the repo fixture and skips host `~/.claude/settings.json`. When run
+from the installed `~/.claude/agents` tree itself, `tests/hook-e2e.test.sh` also
+checks host `~/.claude/settings.json` if present (emitting `SKIP` if absent). Run
+`FLEET_TEST_INSTALLED=1 bash tests/hook-e2e.test.sh` (or `FLEET_TEST_INSTALLED=1 bash tests/run_all.sh`)
+to strictly require and validate real host `$HOME/.claude/settings.json` (empty or
+non-host `SETTINGS` overrides are rejected immediately).
+The hooks accept `agent_type` or `subagentType`, and `tool_input` or
 `toolInput`. An event with neither identity field is still main-session pass-through.
 
 ## Active Agents
@@ -260,7 +267,7 @@ bash scripts/sync-codex-mirror.sh          # regenerate stale mirrors from the .
 bash scripts/sync-codex-mirror.sh --check  # exit 1 if any mirror is stale OR orphaned
 ```
 
-Every generated mirror begins with a versioned ownership header (`# managed-by: sync-codex-mirror.sh v2`) and a Codex runtime note: Claude Code hooks are not installed in Codex, so gate behaviour described in a definition is instruction-only there.
+Every generated mirror begins with a versioned ownership header (`# managed-by: sync-codex-mirror.sh v2`) and a Codex runtime note: Claude Code hooks are not installed in Codex, so gate behaviour described in a definition is instruction-only there. For `review_only` and `review_cli` roles (`mark`, `octavion`, `atia`), the generator also emits Codex-native `sandbox_mode = "read-only"` (`F27`); write roles omit `sandbox_mode` so they inherit the parent session's sandbox policy without escalating privileges.
 
 Run the sync after **any** change to an agent `.md`. The `--check` form belongs in
 preflight; it is deliberately not part of `run_all.sh`, because a missing `~/.codex`
@@ -277,12 +284,14 @@ row are reported as `ORPHAN` under `--check` and removed on normal sync.
 ## Testing & CI
 
 ```bash
-# Run all eight suites at once (Guardrails strict + Bash/Write gate + Grok
-# registration + Hook E2E + P1 bypass + P3 lib hardening + contract-gate meta
-# + gate scope)
+# Run all eleven local suites at once (no LLM/vendor API calls; grok-hooks-registration
+# may invoke local `grok inspect --json` when installed, else checks static files/fixture):
+# Guardrails strict + Bash/Write gate + Grok registration + Hook E2E + P1 bypass +
+# P3 lib hardening + contract-gate meta + gate scope + CLI dispatch unittest +
+# agent-cli E2E + scripts E2E
 bash tests/run_all.sh
 
-# Full contract gate (frontmatter, tools, verdict tokens, line budget, fleet integrity)
+# Full contract gate (frontmatter, tools, verdict tokens, line budget, prompt-route cross-check, fleet integrity)
 bash tests/guardrails.sh --strict
 
 # Bash/Write gate, executor allowlist, CLI wrapper, tracked settings registration
@@ -291,8 +300,11 @@ bash tests/hooks.test.sh
 # Grok hook registration: two active gates, matchers, timeouts, failClosed; retired _xixi absent
 bash tests/grok-hooks-registration.test.sh
 
-# Hook E2E registration & mock execution
+# Hook E2E registration & mock execution (always verifies fixture; checks host ~/.claude/settings.json when installed or FLEET_TEST_INSTALLED=1)
 bash tests/hook-e2e.test.sh
+
+# Opt-in, main-session-only live CLI smoke test (lives under scripts/ per ADR 0006, readonly roles only, NOT in run_all.sh)
+bash scripts/live-cli-smoke.sh --help
 ```
 
 ## Adding a New Agent
