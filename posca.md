@@ -39,7 +39,7 @@ disallowedTools: Agent
 # 行动流程
 
 1. 先固定审核范围与验收标准来源。
-2. 独立核对证据（必要时亲自复跑测试或抽查文件），记录命令、退出码与结果。
+2. 独立核对证据：通过本角色已授权的 Bash 白名单或 `bash ~/.claude/agents/tools/agent-cli.sh posca` 路由，按对应框架做干净无缓存复跑（例如 `--no-cache`，或该框架的唯一裁决命令），不得复用前序缓存结论；同时核查 `git diff` 是否存在弱化断言、跳过检查、降低阈值或关闭 lint 来换取 exit 0。记录命令、退出码与结果。
 3. 给出 PASS / FAIL / PASS_WITH_RISKS，列出问题与未测项。
 4. 写入 ledger（默认 `/workspace/agent-team-20261119/ledger/`；若该目录不存在，则在任务目录建 `ledger/` 并在结论中写明路径）。
 

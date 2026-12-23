@@ -853,8 +853,22 @@ class CliDispatchUnitTests(unittest.TestCase):
             (b"password: abc,PRIVATE_TAIL\n", "password: [REDACTED]"),
             (b"password: abc, PRIVATE_TAIL\n", "password: [REDACTED]"),
             (b"password=abc;PRIVATE_TAIL\n", "password=[REDACTED]"),
+            # Round 10: unquoted space-separated secrets and AWS secret access keys.
+            (b"password: my secret value\n", "password: [REDACTED]"),
+            (b"password=hello world\n", "password=[REDACTED]"),
+            (b"Authorization: Bearer abc def\n", "Authorization: [REDACTED]"),
+            (b"token: abc def\n", "token: [REDACTED]"),
+            (b"api_key=val extra\n", "api_key=[REDACTED]"),
+            (b"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n", "AWS_SECRET_ACCESS_KEY=[REDACTED]"),
+            (b"aws_secret_access_key=SYNTHETIC_AWS_SECRET\n", "aws_secret_access_key=[REDACTED]"),
+            (b"secret_access_key=SYNTHETIC_AWS_SECRET\n", "secret_access_key=[REDACTED]"),
+            (b"password: \"my secret value\"\n", "password: [REDACTED]"),
+            (b"token=x token=y\n", "token=[REDACTED] token=[REDACTED]"),
         ):
             self.assertEqual(cd._tail_summary_fd(io.BytesIO(payload)), want, f"payload={payload!r}")
+            red = cd._tail_summary_fd(io.BytesIO(payload))
+            for leak in (b"secret value", b"hello world", b"abc def", b"EXAMPLEKEY", b"SYNTHETIC_AWS_SECRET"):
+                self.assertNotIn(leak.decode("ascii"), red, f"payload={payload!r} leaked {leak!r}")
 
         # Output exceeding MAX_TAIL_SCAN_BYTES (1 MiB) returns oversized-output placeholder.
         over_1mb = b"safe\n" * (cd.MAX_TAIL_SCAN_BYTES // 4 + 10)

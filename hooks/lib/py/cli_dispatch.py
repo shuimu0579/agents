@@ -63,14 +63,17 @@ SPAWN_ERROR_SENTINEL = -1
 TIMEOUT_RC = 124
 PERMANENT_EXIT_CODES = frozenset({2, 126, 127})
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+SECRET_KEY_ALT = (
+    r"aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|"
+    r"api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
+    r"refresh[_-]?token|private[_-]?key|authorization|token|secret|password"
+)
 SECRET_KEY_PREFIX_RE = re.compile(
-    r"(?i)(?:\\?[\"'])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
-    r"refresh[_-]?token|private[_-]?key|authorization|token|secret|password)(?:\\?[\"'])?[ \t]*[:=][ \t]*"
+    r"(?i)(?:\\?[\"'])?(?:" + SECRET_KEY_ALT + r")(?:\\?[\"'])?[ \t]*[:=][ \t]*"
 )
 SECRET_TRIGGER_RE = re.compile(
     r"(?i)"
-    r"(?P<assign>(?:\\?[\"'])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
-    r"refresh[_-]?token|private[_-]?key|authorization|token|secret|password)(?:\\?[\"'])?[ \t]*[:=][ \t]*)"
+    r"(?P<assign>(?:\\?[\"'])?(?:" + SECRET_KEY_ALT + r")(?:\\?[\"'])?[ \t]*[:=][ \t]*)"
     r"|"
     r"(?P<bearer>(?<![A-Za-z0-9_.-])bearer(?=[ \t]|$)[ \t]*)"
     r"|"
@@ -89,8 +92,7 @@ SECRET_PATTERNS = (
     ),
 )
 SECRET_FULL_LINE_RE = re.compile(
-    r"(?i)^[ \t]*([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
-    r"refresh[_-]?token|private[_-]?key|authorization|token|secret|password)[\"']?[ \t]*[:=][ \t]*)"
+    r"(?i)^[ \t]*([\"']?(?:" + SECRET_KEY_ALT + r")[\"']?[ \t]*[:=][ \t]*)"
     r"(?:\"(?:\\.|[^\"\\\n\r\x0b\x0c])*\"|'(?:\\.|[^'\\\n\r\x0b\x0c])*')[ \t]*$"
 )
 GIT_ALLOWED_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "LOGNAME")
@@ -944,9 +946,24 @@ def _is_quoted_value_boundary(cleaned, j, n):
     return False
 
 
-def _is_bare_value_boundary(cleaned, j, n):
-    if j >= n or cleaned[j] in " \t":
+def _next_field_is_secret_assign(cleaned, j, n):
+    while j < n and cleaned[j] in " \t":
+        j += 1
+    if j >= n:
         return True
+    return (
+        SECRET_TRIGGER_RE.match(cleaned, j) is not None
+        or SECRET_KEY_PREFIX_RE.match(cleaned, j) is not None
+    )
+
+
+def _is_bare_value_boundary(cleaned, j, n):
+    if j >= n:
+        return True
+    if cleaned[j] in " \t":
+        # Unquoted values may contain spaces. Treat space as the end of a bare
+        # token only when the next field is another secret assignment or EOL.
+        return _next_field_is_secret_assign(cleaned, j, n)
     if cleaned[j] == "}":
         k = j
         while k < n and cleaned[k] == "}":
