@@ -34,7 +34,7 @@ bash tests/run_all.sh
 - `~/.codex/agents/*.toml` is a generated mirror. Do not hand-edit it. Re-run `bash scripts/sync-codex-mirror.sh` after any role `.md` change.
 - Any repo-root `*.md` other than `AGENTS.md` / `CLAUDE.md` is loaded as a live agent. Keep `docs/grill-report-2026-12-21.md` untracked. `docs/` and `adr/` frontmatter must not contain both `name:` and `description:`.
 - `scripts/` is denied to executors (ADR 0006). `pin-clis.sh` is main-session-only.
-- A chained route can run 6–10 minutes. Call it first; judge completion by exit status, not heartbeat.
+- A chained route defaults to 10 min per attempt (~20 min for 2-attempt chains, ~30 min for 3-attempt chains). Call it first; judge completion by exit status, not heartbeat.
 - Running a project's tests executes repository code. Hook success is not a sandbox (ADR 0006).
 - Standalone checkouts skip host `~/.claude/settings.json` unless `FLEET_TEST_INSTALLED=1`.
 - `.codex/config.toml` launches `npx -y claude-octopus@<version>`. The pin is exact; transitive integrity is not. Do not hand-edit that entry; `cc-suite:update` owns it.
