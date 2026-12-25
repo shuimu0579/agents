@@ -8,9 +8,11 @@ Exit contract:
 """
 import errno
 import os
+import pwd
 import stat
 import sys
 import time
+import unicodedata
 
 _PY_DIR = os.path.dirname(os.path.realpath(__file__))
 if _PY_DIR not in sys.path:
@@ -31,7 +33,9 @@ from policy import PolicyError, load_contract  # noqa: E402
 MAX_PATH_BYTES = 8192
 MAX_PATH_DEPTH = 128
 MAX_SYMLINKS = 40
-HARDLINK_SCAN_TIMEOUT_SEC = 1.5
+HARDLINK_SCAN_TIMEOUT_SEC = 3.5
+HARDLINK_TOTAL_BUDGET_SEC = 4.0
+_DEADLINE_CHECK_STRIDE = 128
 
 FLEET_PROTECTED_DIRS = frozenset({
     "config",
@@ -52,12 +56,30 @@ CLAUDE_PROTECTED_ENTRIES = frozenset({
     "rules",
     "settings.json",
     "settings.local.json",
+    "CLAUDE.md",
+    "plugins",
+    "commands",
+    "shell-snapshots",
+    "skills",
 })
+
+CLAUDE_FILE_ENTRIES = frozenset({
+    "settings.json",
+    "settings.local.json",
+    "CLAUDE.md",
+})
+
+# Symlink entry whose link itself must stay protected without turning its target
+# (e.g. ~/.agents/skills) into a protected directory inode.
+CLAUDE_SYMLINK_NOFOLLOW_ENTRIES = frozenset({"skills"})
+
+_PRIORITY_WALK_NAMES = frozenset({"agents", "hooks", "commands", "rules", "config"})
 
 HOME_PROTECTED_ENTRIES = frozenset({
     ".grok",
     ".codex",
     ".gitconfig",
+    ".claude.json",
     ".zshrc",
     ".zshenv",
     ".zprofile",
@@ -70,6 +92,13 @@ HOME_PROTECTED_ENTRIES = frozenset({
     ".profile",
 })
 
+# Multi-segment protected directories relative to each home root.
+HOME_MULTI_SEG_PROTECTED = (
+    ("Library", "Python"),
+    (".local", "bin"),
+    (".local", "lib"),
+)
+
 ZDOT_PROTECTED_FILES = frozenset({
     ".zshrc",
     ".zshenv",
@@ -78,15 +107,36 @@ ZDOT_PROTECTED_FILES = frozenset({
     ".zlogout",
 })
 
-PRUNED_MD_DIRS = frozenset({".git"})
-
-
 class ResolutionError(Exception):
     pass
 
 
+class HardlinkTimeoutError(ResolutionError):
+    pass
+
+
 def _cf(value):
-    return value.casefold() if sys.platform == "darwin" else value
+    if sys.platform == "darwin":
+        return unicodedata.normalize("NFD", unicodedata.normalize("NFD", value).casefold())
+    return value
+
+
+_FLEET_PROTECTED_DIRS_CF = frozenset(_cf(x) for x in FLEET_PROTECTED_DIRS)
+_CLAUDE_PROTECTED_ENTRIES_CF = frozenset(_cf(x) for x in CLAUDE_PROTECTED_ENTRIES)
+_HOME_PROTECTED_ENTRIES_CF = frozenset(_cf(x) for x in HOME_PROTECTED_ENTRIES)
+_PRIORITY_WALK_NAMES_CF = frozenset(_cf(x) for x in _PRIORITY_WALK_NAMES)
+
+
+def _is_devnull_sentinel(raw_value):
+    if not raw_value or raw_value[-1].isspace() or not os.path.isabs(raw_value):
+        return False
+    norm = _lex_normalize_no_collapse(raw_value)
+    if norm == os.devnull:
+        return True
+    try:
+        return _strict_realpath(norm) == os.devnull
+    except ResolutionError:
+        return False
 
 
 def _dev_ino_strict(path, follow=True):
@@ -105,10 +155,6 @@ def _matches_prefix(target, prefix):
     if not pc:
         return tc.startswith(os.sep)
     return tc == pc or tc.startswith(pc + os.sep)
-
-
-def _raise_walk_error(err):
-    raise ResolutionError(f"directory walk failed: {err}")
 
 
 def _lex_normalize_no_collapse(path):
@@ -206,7 +252,7 @@ def _strict_realpath(path):
 
 
 def _resolve_env_dir_candidates(raw_value, base_cwd):
-    if not raw_value:
+    if not raw_value or _is_devnull_sentinel(raw_value):
         return []
     if os.path.isabs(raw_value):
         return [_strict_realpath(raw_value)]
@@ -220,24 +266,25 @@ def _resolve_env_dir_candidates(raw_value, base_cwd):
     return out
 
 
-def _extra_protected_paths(home_real, base_cwd):
+def _extra_protected_paths(home_roots, base_cwd):
     """Return additional protected dirs and files (XDG git config, GIT_CONFIG_GLOBAL, ZDOTDIR)."""
     extra_dirs = []
     extra_files = []
 
-    default_xdg = os.path.join(home_real, ".config", "git")
-    extra_dirs.append(default_xdg)
     xdg_env = os.environ.get("XDG_CONFIG_HOME", "")
     for xdg_real in _resolve_env_dir_candidates(xdg_env, base_cwd):
         xdg_git = os.path.join(xdg_real, "git")
         if xdg_git not in extra_dirs:
             extra_dirs.append(xdg_git)
+    for hr in home_roots:
+        default_xdg = os.path.join(hr, ".config", "git")
+        if default_xdg not in extra_dirs:
+            extra_dirs.append(default_xdg)
 
     git_global = os.environ.get("GIT_CONFIG_GLOBAL", "")
-    if git_global and git_global != os.devnull:
-        for gg_real in _resolve_env_dir_candidates(git_global, base_cwd):
-            if gg_real not in extra_files:
-                extra_files.append(gg_real)
+    for gg_real in _resolve_env_dir_candidates(git_global, base_cwd):
+        if gg_real not in extra_files:
+            extra_files.append(gg_real)
 
     zdot = os.environ.get("ZDOTDIR", "")
     for zdot_real in _resolve_env_dir_candidates(zdot, base_cwd):
@@ -249,15 +296,57 @@ def _extra_protected_paths(home_real, base_cwd):
     return extra_dirs, extra_files
 
 
-def _collect_protected_ids(fleet_real, claude_roots, home_real, extra_dirs, extra_files):
+def _anchor_path_rule(path):
+    """Anchor a possibly non-existent path at its deepest existing ancestor inode."""
+    tail_parts = []
+    cur = path
+    while True:
+        try:
+            st = os.lstat(cur)
+            ident = (st.st_dev, st.st_ino)
+            break
+        except FileNotFoundError:
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return None
+            tail_parts.append(os.path.basename(cur))
+            cur = parent
+        except NotADirectoryError as exc:
+            raise ResolutionError(f"not a directory ancestor {cur}: {exc}")
+        except OSError as exc:
+            raise ResolutionError(f"cannot lstat ancestor {cur}: {exc}")
+    tail_parts.reverse()
+    return ident, tuple(_cf(p) for p in tail_parts)
+
+
+def _add_anchored_rule(anchored_rules, path, follow=True):
+    rule = _anchor_path_rule(path)
+    if rule is not None:
+        ident, tail = rule
+        anchored_rules.setdefault(ident, set()).add(tail)
+    if follow:
+        # Also anchor the resolved destination (including dangling symlink targets)
+        # while callers opt out for no-follow entries such as ~/.claude/skills (B1-H3).
+        resolved = _strict_realpath(path)
+        if resolved != path:
+            res_rule = _anchor_path_rule(resolved)
+            if res_rule is not None:
+                res_ident, res_tail = res_rule
+                anchored_rules.setdefault(res_ident, set()).add(res_tail)
+
+
+def _collect_protected_ids(fleet_real, claude_roots, home_roots, extra_dirs, extra_files):
     fleet_id = _dev_ino_strict(fleet_real)
     claude_ids = set()
-    home_id = _dev_ino_strict(home_real)
+    home_ids = set()
     protected_dir_ids = set()
     protected_file_ids = set()
+    anchored_rules = {}
 
     for name in FLEET_PROTECTED_DIRS:
-        ident = _dev_ino_strict(os.path.join(fleet_real, name))
+        full = os.path.join(fleet_real, name)
+        _add_anchored_rule(anchored_rules, full, follow=True)
+        ident = _dev_ino_strict(full)
         if ident is not None:
             protected_dir_ids.add(ident)
 
@@ -267,6 +356,7 @@ def _collect_protected_ids(fleet_real, claude_roots, home_real, extra_dirs, extr
         os.path.join(fleet_real, ".claude", "settings.local.json"),
         os.path.join(fleet_real, ".codex", "config.toml"),
     ):
+        _add_anchored_rule(anchored_rules, p, follow=True)
         ident = _dev_ino_strict(p)
         if ident is not None:
             protected_file_ids.add(ident)
@@ -276,127 +366,197 @@ def _collect_protected_ids(fleet_real, claude_roots, home_real, extra_dirs, extr
         if cid is not None:
             claude_ids.add(cid)
         for entry in CLAUDE_PROTECTED_ENTRIES:
-            ident = _dev_ino_strict(os.path.join(cr, entry))
+            full = os.path.join(cr, entry)
+            follow = entry not in CLAUDE_SYMLINK_NOFOLLOW_ENTRIES
+            _add_anchored_rule(anchored_rules, full, follow=follow)
+            ident = _dev_ino_strict(full, follow=follow)
             if ident is None:
                 continue
-            if entry in ("settings.json", "settings.local.json"):
+            if entry in CLAUDE_FILE_ENTRIES:
                 protected_file_ids.add(ident)
             else:
                 protected_dir_ids.add(ident)
 
-    for entry in HOME_PROTECTED_ENTRIES:
-        ident = _dev_ino_strict(os.path.join(home_real, entry))
-        if ident is None:
-            continue
-        if entry in (".grok", ".codex"):
-            protected_dir_ids.add(ident)
-        else:
-            protected_file_ids.add(ident)
+    for hr in home_roots:
+        hid = _dev_ino_strict(hr)
+        if hid is not None:
+            home_ids.add(hid)
+        for entry in HOME_PROTECTED_ENTRIES:
+            full = os.path.join(hr, entry)
+            _add_anchored_rule(anchored_rules, full)
+            ident = _dev_ino_strict(full)
+            if ident is None:
+                continue
+            if entry in (".grok", ".codex"):
+                protected_dir_ids.add(ident)
+            else:
+                protected_file_ids.add(ident)
+        for segs in HOME_MULTI_SEG_PROTECTED:
+            full = os.path.join(hr, *segs)
+            _add_anchored_rule(anchored_rules, full)
+            ident = _dev_ino_strict(full)
+            if ident is not None:
+                protected_dir_ids.add(ident)
+        for cfg_rel in (
+            (".grok", "config.toml"),
+            (".grok", "hooks", "agent-gates.json"),
+            (".codex", "config.toml"),
+            (".config", "git", "config"),
+        ):
+            full = os.path.join(hr, *cfg_rel)
+            _add_anchored_rule(anchored_rules, full, follow=True)
+            ident = _dev_ino_strict(full)
+            if ident is not None:
+                protected_file_ids.add(ident)
 
     for d in extra_dirs:
+        _add_anchored_rule(anchored_rules, d)
         ident = _dev_ino_strict(d)
         if ident is not None:
             protected_dir_ids.add(ident)
     for f in extra_files:
+        _add_anchored_rule(anchored_rules, f)
         ident = _dev_ino_strict(f)
         if ident is not None:
             protected_file_ids.add(ident)
 
-    return fleet_id, claude_ids, home_id, protected_dir_ids, protected_file_ids
+    return fleet_id, claude_ids, home_ids, protected_dir_ids, protected_file_ids, anchored_rules
 
 
-def _hardlink_hits_protected(
-    target_id, fleet_real, claude_roots, home_real, extra_dirs, protected_file_ids
+def _scan_dir_tree(
+    roots,
+    target_id,
+    deadline,
+    seen_root_ids,
+    md_only=False,
+    skip_dir_ids=None,
+    completed_root_ids=None,
 ):
-    """Walk ALL protected trees and fleet *.md with strict onerror and deadline (C04, F10)."""
-    if target_id in protected_file_ids:
-        return True
-
-    deadline = time.monotonic() + HARDLINK_SCAN_TIMEOUT_SEC
-    seen_dirs = set()
-
-    scan_dirs = [os.path.join(fleet_real, name) for name in FLEET_PROTECTED_DIRS]
-    for cr in claude_roots:
-        for entry in CLAUDE_PROTECTED_ENTRIES:
-            if entry not in ("settings.json", "settings.local.json"):
-                scan_dirs.append(os.path.join(cr, entry))
-    scan_dirs.append(os.path.join(home_real, ".grok"))
-    scan_dirs.append(os.path.join(home_real, ".codex"))
-    scan_dirs.extend(extra_dirs)
-
-    for root in scan_dirs:
+    """Unpruned, lstat-free os.scandir walker checking target_id by inode first (B1-H2/L2/L3, R2-B1-F04/F06)."""
+    _, target_ino = target_id
+    for root in roots:
         if time.monotonic() >= deadline:
-            raise ResolutionError("hard-link scan timed out")
-        root_id = _dev_ino_strict(root, follow=True)
-        if root_id is None or root_id in seen_dirs:
-            continue
+            raise HardlinkTimeoutError("hard-link scan timed out")
         try:
             rst = os.stat(root)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except OSError as exc:
             raise ResolutionError(f"cannot stat protected root {root}: {exc}")
+        root_id = (rst.st_dev, rst.st_ino)
         if not stat.S_ISDIR(rst.st_mode):
             if root_id == target_id:
                 return True
+            if completed_root_ids is not None:
+                completed_root_ids.add(root_id)
             continue
-        seen_dirs.add(root_id)
-        for dirpath, dirnames, filenames in os.walk(
-            root, followlinks=False, onerror=_raise_walk_error
-        ):
-            if time.monotonic() >= deadline:
-                raise ResolutionError("hard-link scan timed out")
-            kept = []
-            for d in dirnames:
-                if time.monotonic() >= deadline:
-                    raise ResolutionError("hard-link scan timed out")
-                dp = os.path.join(dirpath, d)
-                if os.path.islink(dp):
-                    continue
-                did = _dev_ino_strict(dp, follow=False)
-                if did is not None and did not in seen_dirs:
-                    seen_dirs.add(did)
-                    kept.append(d)
-            dirnames[:] = kept
-            for name in filenames:
-                if time.monotonic() >= deadline:
-                    raise ResolutionError("hard-link scan timed out")
-                path = os.path.join(dirpath, name)
-                if os.path.islink(path):
-                    continue
-                ident = _dev_ino_strict(path, follow=False)
-                if ident == target_id:
-                    return True
+        if root_id in seen_root_ids:
+            continue
+        seen_root_ids.add(root_id)
 
-    # Match hard links to any *.md under fleet_real at any depth.
-    fleet_id = _dev_ino_strict(fleet_real, follow=True)
-    if fleet_id is not None:
-        for dirpath, dirnames, filenames in os.walk(
-            fleet_real, followlinks=False, onerror=_raise_walk_error
-        ):
+        stack = [(root, True)]
+        while stack:
             if time.monotonic() >= deadline:
-                raise ResolutionError("hard-link scan timed out")
-            kept_md = []
-            for d in dirnames:
-                if time.monotonic() >= deadline:
-                    raise ResolutionError("hard-link scan timed out")
-                if d not in PRUNED_MD_DIRS and not os.path.islink(os.path.join(dirpath, d)):
-                    kept_md.append(d)
-            dirnames[:] = kept_md
-            for name in filenames:
-                if time.monotonic() >= deadline:
-                    raise ResolutionError("hard-link scan timed out")
-                if not _cf(name).endswith(".md"):
-                    continue
-                path = os.path.join(dirpath, name)
-                if os.path.islink(path):
-                    continue
-                ident = _dev_ino_strict(path, follow=False)
-                if ident == target_id:
-                    return True
-
+                raise HardlinkTimeoutError("hard-link scan timed out")
+            cur_dir, is_top = stack.pop()
+            priority_dirs = []
+            other_dirs = []
+            try:
+                with os.scandir(cur_dir) as it:
+                    entry_count = 0
+                    for entry in it:
+                        entry_count += 1
+                        if entry_count % _DEADLINE_CHECK_STRIDE == 0 and time.monotonic() >= deadline:
+                            raise HardlinkTimeoutError("hard-link scan timed out")
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if is_top and skip_dir_ids:
+                                est = entry.stat(follow_symlinks=False)
+                                if (est.st_dev, est.st_ino) in skip_dir_ids:
+                                    continue
+                            if _cf(entry.name) in _PRIORITY_WALK_NAMES_CF:
+                                priority_dirs.append((entry.path, False))
+                            else:
+                                other_dirs.append((entry.path, False))
+                            continue
+                        if md_only and not _cf(entry.name).endswith(".md"):
+                            continue
+                        if entry.inode() == target_ino:
+                            est = entry.stat(follow_symlinks=False)
+                            if (est.st_dev, est.st_ino) == target_id:
+                                return True
+            except OSError as exc:
+                raise ResolutionError(f"directory walk failed at {cur_dir}: {exc}")
+            if other_dirs:
+                stack.extend(other_dirs)
+            if priority_dirs:
+                stack.extend(priority_dirs)
+        if completed_root_ids is not None:
+            completed_root_ids.add(root_id)
     return False
 
 
-def _lexical_hits_protected(path, fleet_real, claude_roots, home_real, extra_dirs, extra_files):
+def _hardlink_hits_protected(
+    target_id, fleet_real, claude_roots, home_roots, extra_dirs, protected_file_ids, run_start=None
+):
+    if target_id in protected_file_ids:
+        return True
+    now = time.monotonic()
+    deadline = now + HARDLINK_SCAN_TIMEOUT_SEC
+    if run_start is not None:
+        deadline = min(deadline, run_start + HARDLINK_TOTAL_BUDGET_SEC)
+    seen_root_ids = set()
+
+    # 1. Walk fleet protected directories first; record exact completed (st_dev, st_ino) set.
+    step1_completed_ids = set()
+    fleet_dirs = [os.path.join(fleet_real, name) for name in FLEET_PROTECTED_DIRS]
+    if _scan_dir_tree(
+        fleet_dirs, target_id, deadline, seen_root_ids, completed_root_ids=step1_completed_ids
+    ):
+        return True
+
+    # 2. Match hard links to any *.md under fleet_real at any depth, skipping only Step 1 scanned inodes (R2-B1-F04).
+    if _scan_dir_tree(
+        [fleet_real], target_id, deadline, set(), md_only=True, skip_dir_ids=step1_completed_ids
+    ):
+        return True
+
+    # 3. Walk all claude_roots protected subdirs; skip CLAUDE_SYMLINK_NOFOLLOW_ENTRIES only when symlink (R2-B1-F03).
+    claude_dirs = []
+    for cr in claude_roots:
+        for entry in CLAUDE_PROTECTED_ENTRIES:
+            if entry in CLAUDE_FILE_ENTRIES:
+                continue
+            full = os.path.join(cr, entry)
+            if entry in CLAUDE_SYMLINK_NOFOLLOW_ENTRIES:
+                try:
+                    est = os.lstat(full)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError as exc:
+                    raise ResolutionError(f"cannot lstat {full}: {exc}")
+                if stat.S_ISLNK(est.st_mode):
+                    continue
+            claude_dirs.append(full)
+    if _scan_dir_tree(claude_dirs, target_id, deadline, seen_root_ids):
+        return True
+
+    # 4. Walk all home_roots (.grok, .codex, Library/Python, .local/bin, .local/lib) unpruned.
+    home_dirs = []
+    for hr in home_roots:
+        home_dirs.append(os.path.join(hr, ".grok"))
+        home_dirs.append(os.path.join(hr, ".codex"))
+        for segs in HOME_MULTI_SEG_PROTECTED:
+            home_dirs.append(os.path.join(hr, *segs))
+    if _scan_dir_tree(home_dirs, target_id, deadline, seen_root_ids):
+        return True
+
+    # 5. Walk extra_dirs (XDG git config dirs, $HOME before pw_dir).
+    return _scan_dir_tree(extra_dirs, target_id, deadline, seen_root_ids)
+
+
+def _lexical_hits_protected(path, fleet_real, claude_roots, home_roots, extra_dirs, extra_files):
     if _matches_prefix(path, fleet_real) and _cf(os.path.basename(path)).endswith(".md"):
         return True
     for name in FLEET_PROTECTED_DIRS:
@@ -406,9 +566,13 @@ def _lexical_hits_protected(path, fleet_real, claude_roots, home_real, extra_dir
         for entry in CLAUDE_PROTECTED_ENTRIES:
             if _matches_prefix(path, os.path.join(cr, entry)):
                 return True
-    for entry in HOME_PROTECTED_ENTRIES:
-        if _matches_prefix(path, os.path.join(home_real, entry)):
-            return True
+    for hr in home_roots:
+        for entry in HOME_PROTECTED_ENTRIES:
+            if _matches_prefix(path, os.path.join(hr, entry)):
+                return True
+        for segs in HOME_MULTI_SEG_PROTECTED:
+            if _matches_prefix(path, os.path.join(hr, *segs)):
+                return True
     for d in extra_dirs:
         if _matches_prefix(path, d):
             return True
@@ -419,7 +583,7 @@ def _lexical_hits_protected(path, fleet_real, claude_roots, home_real, extra_dir
 
 
 def _ancestor_inode_hits_protected(
-    candidate, fleet_id, claude_ids, home_id, protected_dir_ids, protected_file_ids
+    candidate, fleet_id, claude_ids, home_ids, protected_dir_ids, protected_file_ids, anchored_rules
 ):
     tail_parts = []
     cur = candidate
@@ -451,22 +615,30 @@ def _ancestor_inode_hits_protected(
         if ident is not None:
             if ident in protected_dir_ids or ident in protected_file_ids:
                 return True
+            rel_cf = tuple(_cf(p) for p in rel_parts)
+            rules = anchored_rules.get(ident)
+            if rules:
+                for rule_tail in rules:
+                    if not rule_tail or (
+                        len(rel_cf) >= len(rule_tail) and rel_cf[: len(rule_tail)] == rule_tail
+                    ):
+                        return True
             if fleet_id is not None and ident == fleet_id and rel_parts:
-                if _cf(rel_parts[0]) in FLEET_PROTECTED_DIRS:
+                if _cf(rel_parts[0]) in _FLEET_PROTECTED_DIRS_CF:
                     return True
                 if _cf(rel_parts[-1]).endswith(".md"):
                     return True
             if ident in claude_ids and rel_parts:
-                if _cf(rel_parts[0]) in CLAUDE_PROTECTED_ENTRIES:
+                if _cf(rel_parts[0]) in _CLAUDE_PROTECTED_ENTRIES_CF:
                     return True
-            if home_id is not None and ident == home_id and rel_parts:
+            if ident in home_ids and rel_parts:
                 first = _cf(rel_parts[0])
-                if first in HOME_PROTECTED_ENTRIES:
+                if first in _HOME_PROTECTED_ENTRIES_CF:
                     return True
                 if (
                     len(rel_parts) >= 2
                     and first == ".claude"
-                    and _cf(rel_parts[1]) in CLAUDE_PROTECTED_ENTRIES
+                    and _cf(rel_parts[1]) in _CLAUDE_PROTECTED_ENTRIES_CF
                 ):
                     return True
                 if (
@@ -483,25 +655,42 @@ def _ancestor_inode_hits_protected(
     return False
 
 
-def _is_protected(visited_paths, target, fleet_real, claude_roots, home_real, extra_dirs, extra_files):
+def _is_protected(
+    visited_paths,
+    target,
+    fleet_real,
+    claude_roots,
+    home_roots,
+    extra_dirs,
+    extra_files,
+    run_start=None,
+):
     # Step 7a: evaluate EVERY visited path (catches intermediate protected
     # namespaces and outward symlinks sitting inside protected trees, H03).
     for cand in visited_paths:
-        if _lexical_hits_protected(cand, fleet_real, claude_roots, home_real, extra_dirs, extra_files):
+        if _lexical_hits_protected(cand, fleet_real, claude_roots, home_roots, extra_dirs, extra_files):
             return True
 
     # Step 7b: APFS firmlink & ancestor (st_dev, st_ino) + relative tail check
-    # on EVERY visited path (checking symlink inodes and intermediate namespaces).
-    fleet_id, claude_ids, home_id, protected_dir_ids, protected_file_ids = (
-        _collect_protected_ids(fleet_real, claude_roots, home_real, extra_dirs, extra_files)
+    # on EVERY visited path (checking symlink inodes, intermediate namespaces,
+    # and non-existent env-configured control-plane targets, B2/B1-H3/H4).
+    fleet_id, claude_ids, home_ids, protected_dir_ids, protected_file_ids, anchored_rules = (
+        _collect_protected_ids(fleet_real, claude_roots, home_roots, extra_dirs, extra_files)
     )
     for cand in visited_paths:
         if _ancestor_inode_hits_protected(
-            cand, fleet_id, claude_ids, home_id, protected_dir_ids, protected_file_ids
+            cand,
+            fleet_id,
+            claude_ids,
+            home_ids,
+            protected_dir_ids,
+            protected_file_ids,
+            anchored_rules,
         ):
             return True
 
-    # Step 7c: complete hard-link scan when target exists with st_nlink > 1 (C04).
+    # Step 7c: complete unpruned hard-link scan over all protected trees when
+    # target exists with st_nlink > 1 (fails closed on timeout/unreadable dir).
     try:
         tst = os.stat(target)
     except (FileNotFoundError, NotADirectoryError):
@@ -516,9 +705,10 @@ def _is_protected(visited_paths, target, fleet_real, claude_roots, home_real, ex
             (tst.st_dev, tst.st_ino),
             fleet_real,
             claude_roots,
-            home_real,
+            home_roots,
             extra_dirs,
             protected_file_ids,
+            run_start=run_start,
         ):
             return True
 
@@ -526,6 +716,7 @@ def _is_protected(visited_paths, target, fleet_real, claude_roots, home_real, ex
 
 
 def _run(argv):
+    run_start = time.monotonic()
     if len(argv) != 1 or not argv[0]:
         return emit_deny("[write-hook] BLOCKED: invalid write gate invocation (rule:internal-error).")
     fleet_root = argv[0]
@@ -541,7 +732,8 @@ def _run(argv):
             "[write-hook] BLOCKED: HOME unset or non-absolute — cannot evaluate Write/Edit protection (rule:env-home)."
         )
 
-    default_claude_home = os.path.join(home, ".claude")
+    home_is_devnull = _is_devnull_sentinel(home)
+    default_claude_home = "" if home_is_devnull else os.path.join(home, ".claude")
     claude_home = os.environ.get("CLAUDE_CONFIG_DIR") or default_claude_home
 
     try:
@@ -639,16 +831,46 @@ def _run(argv):
 
     try:
         target, visited_paths = _resolve_strict_trace(raw_abs)
-        home_real = _strict_realpath(home)
+        home_roots = []
+        if not home_is_devnull:
+            home_roots.append(_strict_realpath(home))
+        try:
+            pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            pw_dir = ""
+        if pw_dir and os.path.isabs(pw_dir) and not _is_devnull_sentinel(pw_dir):
+            pw_real = _strict_realpath(pw_dir)
+            if pw_real not in home_roots:
+                home_roots.append(pw_real)
+        if not home_roots:
+            write_audit_log(claude_home, "write", agent, session_id, "env-home", "deny")
+            return emit_deny(
+                "[write-hook] BLOCKED: HOME and passwd directory resolve to /dev/null — cannot evaluate Write/Edit protection (rule:env-home)."
+            )
         claude_roots = []
-        for candidate in (claude_home, default_claude_home):
-            if candidate and os.path.isabs(candidate):
-                rc_path = _strict_realpath(candidate)
-                if rc_path not in claude_roots:
-                    claude_roots.append(rc_path)
-        extra_dirs, extra_files = _extra_protected_paths(home_real, base_cwd)
+        raw_claude_env = os.environ.get("CLAUDE_CONFIG_DIR", "")
+        for rc_path in _resolve_env_dir_candidates(raw_claude_env, base_cwd):
+            if rc_path not in claude_roots:
+                claude_roots.append(rc_path)
+        for hr in home_roots:
+            rc_path = _strict_realpath(os.path.join(hr, ".claude"))
+            if rc_path not in claude_roots:
+                claude_roots.append(rc_path)
+        extra_dirs, extra_files = _extra_protected_paths(home_roots, base_cwd)
         protected = _is_protected(
-            visited_paths, target, fleet_real, claude_roots, home_real, extra_dirs, extra_files
+            visited_paths,
+            target,
+            fleet_real,
+            claude_roots,
+            home_roots,
+            extra_dirs,
+            extra_files,
+            run_start=run_start,
+        )
+    except HardlinkTimeoutError:
+        write_audit_log(claude_home, "write", agent, session_id, "hardlink-timeout", "deny")
+        return emit_deny(
+            "[write-hook] BLOCKED: hard-link verification timed out before completing protected-tree scan (rule:hardlink-timeout)."
         )
     except (OSError, ResolutionError):
         write_audit_log(claude_home, "write", agent, session_id, "realpath", "deny")

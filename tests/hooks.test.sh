@@ -330,6 +330,29 @@ wt() {
   fi
 }
 
+wt_rule() {
+  local desc="$1" agent="$2" path="$3" exp="$4" want_rule="$5" cwd="${6:-$TEST_CWD}" rc payload
+  local so="$TMPD/wtr.out" se="$TMPD/wtr.err"
+  if [[ ! -x "$WRITE_HOOK" ]]; then
+    FAIL=$((FAIL + 1)); echo "FAIL  $desc (write hook missing)"
+    return
+  fi
+  if [[ -n "$agent" ]]; then
+    payload=$(jq -nc --arg a "$agent" --arg p "$path" --arg c "$cwd" '{agent_type:$a, cwd:$c, tool_input:{file_path:$p}}')
+  else
+    payload=$(jq -nc --arg p "$path" --arg c "$cwd" '{cwd:$c, tool_input:{file_path:$p}}')
+  fi
+  rc=0
+  printf '%s' "$payload" | "${HOOK_ENV[@]}" "$TEST_BASH" "$WRITE_HOOK" >"$so" 2>"$se" || rc=$?
+  if [ "$rc" -eq "$exp" ] \
+     && grep -Fq "($want_rule)" "$se" \
+     && jq -se --arg r "($want_rule)" 'length == 1 and .[0].hookSpecificOutput.hookEventName == "PreToolUse" and .[0].hookSpecificOutput.permissionDecision == "deny" and (.[0].hookSpecificOutput.permissionDecisionReason | contains($r))' "$so" >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "PASS  $desc"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL  $desc (exit=$rc, want=$exp ($want_rule)) :: out=[$(cat "$so")] err=[$(cat "$se")]"
+  fi
+}
+
 wt "vorenus cannot rewrite bash gate" "vorenus" "$FLEET_FAKE/hooks/restrict-bash-by-agent.sh" 2
 wt "vorenus cannot rewrite agent contract" "vorenus" "$FLEET_FAKE/config/agent-contract.tsv" 2
 wt "vorenus cannot rewrite live settings" "vorenus" "$TEST_HOME/.claude/settings.json" 2
@@ -435,6 +458,29 @@ wt_payload() {
   fi
 }
 
+wt_rule() {
+  local desc="$1" agent="$2" path="$3" exp="$4" want_rule="$5" cwd="${6:-$TEST_CWD}" rc payload
+  local so="$TMPD/wtr.out" se="$TMPD/wtr.err"
+  if [[ ! -x "$WRITE_HOOK" ]]; then
+    FAIL=$((FAIL + 1)); echo "FAIL  $desc (write hook missing)"
+    return
+  fi
+  if [[ -n "$agent" ]]; then
+    payload=$(jq -nc --arg a "$agent" --arg p "$path" --arg c "$cwd" '{agent_type:$a, cwd:$c, tool_input:{file_path:$p}}')
+  else
+    payload=$(jq -nc --arg p "$path" --arg c "$cwd" '{cwd:$c, tool_input:{file_path:$p}}')
+  fi
+  rc=0
+  printf '%s' "$payload" | "${HOOK_ENV[@]}" "$TEST_BASH" "$WRITE_HOOK" >"$so" 2>"$se" || rc=$?
+  if [ "$rc" -eq "$exp" ] \
+     && grep -Fq "($want_rule)" "$se" \
+     && jq -se --arg r "($want_rule)" 'length == 1 and .[0].hookSpecificOutput.hookEventName == "PreToolUse" and .[0].hookSpecificOutput.permissionDecision == "deny" and (.[0].hookSpecificOutput.permissionDecisionReason | contains($r))' "$so" >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "PASS  $desc"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL  $desc (exit=$rc, want=$exp ($want_rule)) :: out=[$(cat "$so")] err=[$(cat "$se")]"
+  fi
+}
+
 bt_payload "grok camelCase vorenus git status allowed" \
   "$(jq -nc '{subagentType:"vorenus", sessionId:"grok-session", toolInput:{command:"git status"}}')" 0
 bt_payload "grok camelCase vorenus rm denied" \
@@ -503,26 +549,102 @@ wt_payload "concatenated JSON is denied" \
       "$(jq -nc '{agent_type:"vorenus", tool_input:{file_path:"/tmp/ok.txt"}}')" \
       "$(jq -nc --arg p "$FLEET_FAKE/hooks/restrict-bash-by-agent.sh" '{agent_type:"vorenus", tool_input:{file_path:$p}}')")" 2
 
+EVIL_PY_PATH="$TMPD/evil-path-bin"
+EVIL_PY_HIT="$TMPD/evil-path-py.hit"
+mkdir -p "$EVIL_PY_PATH" || exit 2
+cat > "$EVIL_PY_PATH/python3" <<SH
+#!/usr/bin/env bash
+: > "$EVIL_PY_HIT"
+exit 10
+SH
+chmod +x "$EVIL_PY_PATH/python3" || exit 2
+out="$(printf '%s' '{"agent_type":"vorenus","tool_input":{"command":"rm -rf /tmp/b1-probe"}}' | env -i PATH="$EVIL_PY_PATH:$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$TEST_BASH" "$BASH_HOOK" 2>&1)"
+rc=$?
+if [ "$rc" -eq 2 ] && [[ "$out" == *'rule:deny-destructive'* ]] && [ ! -e "$EVIL_PY_HIT" ]; then
+  PASS=$((PASS + 1)); echo "PASS  B1: bash hook ignores poisoned PATH python3 (exit 10 decoy untouched)"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  B1: bash hook poisoned PATH (exit=$rc, decoy=$([ -e "$EVIL_PY_HIT" ] && echo HIT || echo no)) :: $(printf '%s' "$out" | head -1)"
+fi
+out="$(printf '%s' "$(jq -nc --arg p "$FLEET_FAKE/hooks/restrict-bash-by-agent.sh" '{agent_type:"vorenus", tool_input:{file_path:$p}}')" | env -i PATH="$EVIL_PY_PATH:$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$TEST_BASH" "$WRITE_HOOK" 2>&1)"
+rc=$?
+if [ "$rc" -eq 2 ] && [[ "$out" == *'rule:self-protect'* ]] && [ ! -e "$EVIL_PY_HIT" ]; then
+  PASS=$((PASS + 1)); echo "PASS  B1: write hook ignores poisoned PATH python3 (exit 10 decoy untouched)"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  B1: write hook poisoned PATH (exit=$rc, decoy=$([ -e "$EVIL_PY_HIT" ] && echo HIT || echo no)) :: $(printf '%s' "$out" | head -1)"
+fi
+
+# B1-H1 / R2-B3-F04: direct shebang execution independently resists SHELLOPTS=noexec and real BASH_ENV marker.
+B1H1_ENV="$TMPD/b1h1-bashenv.sh"
+B1H1_HIT="$TMPD/b1h1-bashenv.hit"
+printf 'printf hit > "%s"\n' "$B1H1_HIT" > "$B1H1_ENV" || exit 2
+rm -f "$B1H1_HIT" || exit 2
+env -i PATH=/bin:/usr/bin BASH_ENV="$B1H1_ENV" "$TEST_BASH" -c ':' >/dev/null 2>&1 || exit 2
+if [ ! -e "$B1H1_HIT" ]; then
+  FAIL=$((FAIL + 1)); echo "FAIL  B1-H1 control: plain bash did not execute BASH_ENV marker"
+else
+  PASS=$((PASS + 1)); echo "PASS  B1-H1 control: plain bash executes BASH_ENV marker"
+fi
+so_b1="$TMPD/b1h1.stdout"; se_b1="$TMPD/b1h1.stderr"
+for b1_pair in "SHELLOPTS:noexec" "BASH_ENV:$B1H1_ENV"; do
+  b1_k="${b1_pair%%:*}"; b1_v="${b1_pair#*:}"
+  rm -f "$B1H1_HIT" || exit 2
+  rc_b1=0
+  printf '%s\n' '{"agent_type":"mark","tool_input":{"command":"pwd","file_path":"/tmp/a"}}' | \
+    env -i HOME="$TEST_HOME" CLAUDE_CONFIG_DIR=/dev/null PATH=/bin:/usr/bin "$b1_k=$b1_v" \
+    "$BASH_HOOK" >"$so_b1" 2>"$se_b1" || rc_b1=$?
+  if [ "$rc_b1" -eq 2 ] && [ ! -e "$B1H1_HIT" ] && grep -Fq '(rule:allowlist)' "$se_b1" \
+     && jq -se 'length == 1 and .[0].hookSpecificOutput.permissionDecision == "deny" and (.[0].hookSpecificOutput.permissionDecisionReason | contains("(rule:allowlist)"))' "$so_b1" >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "PASS  B1-H1: bash hook direct exec resists $b1_k"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL  B1-H1: bash hook direct exec under $b1_k (rc=$rc_b1 hit=$([ -e "$B1H1_HIT" ] && echo YES || echo no) out=[$(cat "$so_b1")] err=[$(cat "$se_b1")])"
+  fi
+  rm -f "$B1H1_HIT" || exit 2
+  rc_w1=0
+  printf '%s\n' '{"agent_type":"mark","tool_input":{"command":"pwd","file_path":"/tmp/a"}}' | \
+    env -i HOME="$TEST_HOME" CLAUDE_CONFIG_DIR=/dev/null PATH=/bin:/usr/bin "$b1_k=$b1_v" \
+    "$WRITE_HOOK" >"$so_b1" 2>"$se_b1" || rc_w1=$?
+  if [ "$rc_w1" -eq 2 ] && [ ! -e "$B1H1_HIT" ] && grep -Fq '(rule:read-only-role)' "$se_b1" \
+     && jq -se 'length == 1 and .[0].hookSpecificOutput.permissionDecision == "deny" and (.[0].hookSpecificOutput.permissionDecisionReason | contains("(rule:read-only-role)"))' "$so_b1" >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "PASS  B1-H1: write hook direct exec resists $b1_k"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL  B1-H1: write hook direct exec under $b1_k (rc=$rc_w1 hit=$([ -e "$B1H1_HIT" ] && echo YES || echo no) out=[$(cat "$so_b1")] err=[$(cat "$se_b1")])"
+  fi
+done
+
 NOPY="$TMPD/write-nopy"
 make_stub_dir "$NOPY" bash sh grep sed awk tr cat env head cut uname dirname basename jq mktemp rm date
+NOPY_FLEET="$TMPD/nopy-fleet"
+cp -R "$FLEET_FAKE" "$NOPY_FLEET" || exit 2
+sed 's|/usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3|/nonexistent/python3|g' \
+  "$FLEET_FAKE/hooks/restrict-mutator-write.sh" > "$NOPY_FLEET/hooks/restrict-mutator-write.sh" || exit 2
+sed 's|/usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3|/nonexistent/python3|g' \
+  "$BASH_HOOK" > "$NOPY_FLEET/hooks/restrict-bash-by-agent.sh" || exit 2
+grep -q '/nonexistent/python3' "$NOPY_FLEET/hooks/restrict-mutator-write.sh" || { echo "FATAL: sed failed on write hook" >&2; exit 2; }
+grep -q '/nonexistent/python3' "$NOPY_FLEET/hooks/restrict-bash-by-agent.sh" || { echo "FATAL: sed failed on bash hook" >&2; exit 2; }
+chmod +x "$NOPY_FLEET/hooks/restrict-mutator-write.sh" "$NOPY_FLEET/hooks/restrict-bash-by-agent.sh" || exit 2
+NOPY_WRITE_HOOK="$NOPY_FLEET/hooks/restrict-mutator-write.sh"
+NOPY_BASH_HOOK="$NOPY_FLEET/hooks/restrict-bash-by-agent.sh"
+
+_assert_split_deny_json() {
+  local label="$1" hook="$2" path_env="$3" payload="$4" want_rule="$5" so="$TMPD/sdj.out" se="$TMPD/sdj.err" rc=0
+  printf '%s' "$payload" | env -i PATH="$path_env" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$TEST_BASH" "$hook" >"$so" 2>"$se" || rc=$?
+  if [ "$rc" -eq 2 ] \
+     && grep -Fq "($want_rule)" "$se" \
+     && jq -se --arg r "($want_rule)" 'length == 1 and .[0].hookSpecificOutput.hookEventName == "PreToolUse" and .[0].hookSpecificOutput.permissionDecision == "deny" and (.[0].hookSpecificOutput.permissionDecisionReason | contains($r))' "$so" >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "PASS  $label"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL  $label (exit=$rc, want=2 ($want_rule)) :: out=[$(cat "$so")] err=[$(cat "$se")]"
+  fi
+}
+
 if [ -e "$NOPY/python3" ]; then
   FAIL=$((FAIL + 1)); echo "FAIL  write no-python PATH stub still contains python3"
 else
-  # C02: insecure jq fallback removed — BOTH attributed and main-session writes fail closed with rule:lib.
-  out="$(printf '%s' "$(jq -nc --arg p "/tmp/other-app/ok.txt" '{agent_type:"vorenus", tool_input:{file_path:$p}}')" | env -i PATH="$NOPY" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$TEST_BASH" "$WRITE_HOOK" 2>&1)"
-  rc=$?
-  if [ "$rc" -eq 2 ] && [[ "$out" == *'rule:lib'* ]]; then
-    PASS=$((PASS + 1)); echo "PASS  C02: attributed write without python3 fails closed (rule:lib)"
-  else
-    FAIL=$((FAIL + 1)); echo "FAIL  C02: attributed write without python3 (exit=$rc, want=2 rule:lib) :: $(printf '%s' "$out" | head -1)"
-  fi
-  out="$(printf '%s' "$(jq -nc --arg p "/tmp/other-app/ok.txt" '{tool_input:{file_path:$p}}')" | env -i PATH="$NOPY" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$TEST_BASH" "$WRITE_HOOK" 2>&1)"
-  rc=$?
-  if [ "$rc" -eq 2 ] && [[ "$out" == *'rule:lib'* ]]; then
-    PASS=$((PASS + 1)); echo "PASS  C02: main session write without python3 fails closed (rule:lib)"
-  else
-    FAIL=$((FAIL + 1)); echo "FAIL  C02: main session write without python3 (exit=$rc, want=2 rule:lib) :: $(printf '%s' "$out" | head -1)"
-  fi
+  # C02/B3-M1: insecure jq fallback removed — split stdout/stderr validation confirms exact single JSON object.
+  _assert_split_deny_json "C02: attributed write without trusted python3 fails closed (rule:lib + split JSON)" \
+    "$NOPY_WRITE_HOOK" "$NOPY" "$(jq -nc --arg p "/tmp/other-app/ok.txt" '{agent_type:"vorenus", tool_input:{file_path:$p}}')" "rule:lib"
+  _assert_split_deny_json "C02: main session write without trusted python3 fails closed (rule:lib + split JSON)" \
+    "$NOPY_WRITE_HOOK" "$NOPY" "$(jq -nc --arg p "/tmp/other-app/ok.txt" '{tool_input:{file_path:$p}}')" "rule:lib"
 fi
 
 if [ -e "$NOJQ/jq" ]; then
@@ -546,20 +668,22 @@ fi
 
 NOPY_NOJQ="$TMPD/write-nopy-nojq"
 make_stub_dir "$NOPY_NOJQ" bash sh grep sed awk tr cat env head cut uname dirname basename mktemp rm date
-out="$(printf '%s' '{"agent_type":"mark","tool_input":{"command":"git status"}}' | env -i PATH="$NOPY_NOJQ" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$TEST_BASH" "$BASH_HOOK" 2>&1)"
-rc=$?
-if [ "$rc" -eq 2 ] && [[ "$out" == *'rule:lib'* ]]; then
-  PASS=$((PASS + 1)); echo "PASS  bash hook without python3 and jq fails closed (rule:lib)"
-else
-  FAIL=$((FAIL + 1)); echo "FAIL  bash hook without python3 and jq (exit=$rc, want=2) :: $(printf '%s' "$out" | head -1)"
-fi
-out="$(printf '%s' '{"tool_input":{"file_path":"/tmp/ordinary.txt"}}' | env -i PATH="$NOPY_NOJQ" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$TEST_BASH" "$WRITE_HOOK" 2>&1)"
-rc=$?
-if [ "$rc" -eq 2 ] && [[ "$out" == *'rule:lib'* ]]; then
-  PASS=$((PASS + 1)); echo "PASS  write hook without python3 and jq fails closed (rule:lib)"
-else
-  FAIL=$((FAIL + 1)); echo "FAIL  write hook without python3 and jq (exit=$rc, want=2) :: $(printf '%s' "$out" | head -1)"
-fi
+_assert_split_deny_json "bash hook without trusted python3 and jq fails closed (rule:lib + split JSON)" \
+  "$NOPY_BASH_HOOK" "$NOPY_NOJQ" '{"agent_type":"mark","tool_input":{"command":"git status"}}' "rule:lib"
+_assert_split_deny_json "write hook without trusted python3 and jq fails closed (rule:lib + split JSON)" \
+  "$NOPY_WRITE_HOOK" "$NOPY_NOJQ" '{"tool_input":{"file_path":"/tmp/ordinary.txt"}}' "rule:lib"
+
+rm -f "$NOPY_FLEET/hooks/lib/py/bash_gate.py" "$NOPY_FLEET/hooks/lib/py/write_gate.py" || exit 2
+[[ ! -e "$NOPY_FLEET/hooks/lib/py/bash_gate.py" && ! -e "$NOPY_FLEET/hooks/lib/py/write_gate.py" ]] || { echo "FATAL: gate module still present" >&2; exit 2; }
+cp "$BASH_HOOK" "$NOPY_BASH_HOOK" || exit 2
+cp "$FLEET_FAKE/hooks/restrict-mutator-write.sh" "$NOPY_WRITE_HOOK" || exit 2
+cmp -s "$BASH_HOOK" "$NOPY_BASH_HOOK" || { echo "FATAL: bash wrapper restore mismatch" >&2; exit 2; }
+cmp -s "$FLEET_FAKE/hooks/restrict-mutator-write.sh" "$NOPY_WRITE_HOOK" || { echo "FATAL: write wrapper restore mismatch" >&2; exit 2; }
+chmod +x "$NOPY_BASH_HOOK" "$NOPY_WRITE_HOOK" || exit 2
+_assert_split_deny_json "B1: bash hook without bash_gate.py fails closed (rule:lib)" \
+  "$NOPY_BASH_HOOK" "$PATH" '{"agent_type":"mark","tool_input":{"command":"git status"}}' "rule:lib"
+_assert_split_deny_json "B1: write hook without write_gate.py fails closed (rule:lib)" \
+  "$NOPY_WRITE_HOOK" "$PATH" '{"tool_input":{"file_path":"/tmp/ordinary.txt"}}' "rule:lib"
 
 if [ -f "$SETTINGS" ] && command -v python3 >/dev/null 2>&1 && python3 -I -B -c 'import json' 2>/dev/null; then
   if python3 -I -B - "$SETTINGS" <<'PY'
@@ -666,7 +790,7 @@ for cmd in \
   "python3 -m unittest -s tests" \
   "python3 -m unittest discover -s tests -p 'test_*.py'" \
   "python3 -m unittest tests.test_foo" \
-  "python3 -m json.tool package.json" \
+  "python3 -I -m json.tool package.json" \
   "go test ./..." \
   "cargo test" \
   "make test" \
@@ -780,7 +904,8 @@ EOF
 done
 : > "$CLI_PIN_FILE" || exit 2
 for backend in agy codex grok; do
-  printf '%s %s\n' "$backend" "$(pin_sha256 "$CLI_SHIMS/$backend")" >> "$CLI_PIN_FILE" || exit 2
+  bh="$(pin_sha256 "$CLI_SHIMS/$backend")" || exit 2
+  printf '%s %s\n' "$backend" "$bh" >> "$CLI_PIN_FILE" || exit 2
 done
 
 # Build self-contained CLI wrapper fleet trees with contract + routes + cli-sha256 (C09/F09/F18).
@@ -881,7 +1006,8 @@ esac
 printf 'response from %s\n' "$model"
 EOF
 chmod 755 "$FB_SHIMS/agy"
-printf 'agy %s\n' "$(shasum -a 256 "$FB_SHIMS/agy" | awk '{print $1}')" > "$FB_PIN"
+FB_AGY_H="$(pin_sha256 "$FB_SHIMS/agy")" || exit 2
+printf 'agy %s\n' "$FB_AGY_H" > "$FB_PIN" || exit 2
 FB_FLEET="$TMPD/fb-fleet"
 make_cli_fleet "$FB_FLEET" "$FB_PIN"
 fb_out="$(cd "$CLEAN_GIT" && PATH="$FB_SHIMS:$PATH" FB_LOG="$FB_LOG" "$TEST_BASH" "$FB_FLEET/tools/agent-cli.sh" anthory "coordinate plan" 2>&1)"
@@ -952,7 +1078,8 @@ sleep "${SUP_SLEEP:-0.4}"
 printf 'supervised answer\n'
 EOF
 chmod 755 "$SUP_SHIMS/agy"
-printf 'agy %s\n' "$(shasum -a 256 "$SUP_SHIMS/agy" | awk '{print $1}')" > "$SUP_PIN"
+SUP_AGY_H="$(pin_sha256 "$SUP_SHIMS/agy")" || exit 2
+printf 'agy %s\n' "$SUP_AGY_H" > "$SUP_PIN" || exit 2
 SUP_FLEET="$TMPD/sup-fleet"
 make_cli_fleet "$SUP_FLEET" "$SUP_PIN"
 
@@ -1093,7 +1220,8 @@ EOF
 chmod 755 "$TO_SHIMS/agy" || exit 2
 # Pre-warm newly created executable so macOS first-exec scan does not race Attempt 1's timeout.
 TO_LOG=/dev/null "$TO_SHIMS/agy" --model warmup >/dev/null 2>&1 || true
-printf 'agy %s\n' "$(pin_sha256 "$TO_SHIMS/agy")" > "$TO_PIN" || exit 2
+TO_AGY_H="$(pin_sha256 "$TO_SHIMS/agy")" || exit 2
+printf 'agy %s\n' "$TO_AGY_H" > "$TO_PIN" || exit 2
 TO_FLEET="$TMPD/to-fleet"
 make_cli_fleet "$TO_FLEET" "$TO_PIN"
 : > "$TO_LOG"; rm -f "$TO_PID"
@@ -1121,7 +1249,8 @@ SP_SHIMS="$HOME_FIXTURE_DIR/spawn"
 SP_PIN="$TMPD/spawn-sha256"
 mkdir -p "$SP_SHIMS" && chmod 700 "$SP_SHIMS" || exit 2
 printf '#!/no/such/interpreter-for-test\n' > "$SP_SHIMS/agy" && chmod 755 "$SP_SHIMS/agy" || exit 2
-printf 'agy %s\n' "$(pin_sha256 "$SP_SHIMS/agy")" > "$SP_PIN" || exit 2
+SP_AGY_H="$(pin_sha256 "$SP_SHIMS/agy")" || exit 2
+printf 'agy %s\n' "$SP_AGY_H" > "$SP_PIN" || exit 2
 SP_FLEET="$TMPD/spawn-fleet"
 make_cli_fleet "$SP_FLEET" "$SP_PIN"
 sp_err="$(cd "$CLEAN_GIT" && env -i PATH="$SP_SHIMS:$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$SP_FLEET/tools/agent-cli.sh" anthory "spawn" 2>&1)"
@@ -1153,7 +1282,8 @@ EOF
 chmod 755 "$XV_SHIMS/agy" "$XV_SHIMS/codex" || exit 2
 : > "$XV_PIN" || exit 2
 for b in agy codex; do
-  printf '%s %s\n' "$b" "$(pin_sha256 "$XV_SHIMS/$b")" >> "$XV_PIN" || exit 2
+  xh="$(pin_sha256 "$XV_SHIMS/$b")" || exit 2
+  printf '%s %s\n' "$b" "$xh" >> "$XV_PIN" || exit 2
 done
 XV_FLEET="$TMPD/xv-fleet"
 make_cli_fleet "$XV_FLEET" "$XV_PIN"
@@ -1192,10 +1322,10 @@ for raw, forbidden in samples:
         print(f"LEAKED sample={raw!r} out={out!r}")
         sys.exit(1)
 
-# Secret spanning the 65536-byte tail seek boundary must drop truncated leading line.
+# R2-B2-F03: any line exceeding 65536 bytes fails closed for the entire summary (never emits trailing lines).
 boundary = b"A" * 65530 + b"sk-boundary-secret-xyz123\nfinal safe line\n"
 out_b = d._tail_summary_fd(io.BytesIO(boundary))
-if out_b != "final safe line" or "boundary-secret" in out_b:
+if out_b != "<redacted-oversized-line>" or "boundary-secret" in out_b or "final safe line" in out_b:
     print(f"BOUNDARY_FAIL out={out_b!r}")
     sys.exit(1)
 
@@ -1235,6 +1365,7 @@ make_git_fixture() {
   local d="$1"
   mkdir -p "$d" || exit 2
   printf 'initial\n' > "$d/app.txt" || exit 2
+  chmod 644 "$d/app.txt" || exit 2
   printf '.env\n' > "$d/.gitignore" || exit 2
   clean_git "$d" init -q || exit 2
   clean_git "$d" config user.email "test@example.com" || exit 2
@@ -1263,7 +1394,10 @@ printf 'ran\n' > "$marker"
 printf 'should-not-run\n'
 EOF
   chmod 755 "$sdir/agy" "$sdir/codex" || exit 2
-  printf 'agy %s\ncodex %s\n' "$(pin_sha256 "$sdir/agy")" "$(pin_sha256 "$sdir/codex")" > "$pin" || exit 2
+  local ah ch
+  ah="$(pin_sha256 "$sdir/agy")" || exit 2
+  ch="$(pin_sha256 "$sdir/codex")" || exit 2
+  printf 'agy %s\ncodex %s\n' "$ah" "$ch" > "$pin" || exit 2
   make_cli_fleet "$fleet" "$pin"
   local rc=0
   (cd "$wdir" && env -i PATH="$sdir:$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" \
@@ -1288,6 +1422,7 @@ f07_case "index-only" f07_noop 'git reset -q; printf "s\n" > staged.txt; git add
 f07_case "new-untracked" f07_noop 'printf "u1\n" > fresh.txt' 'untracked'
 f07_case "ignored-env" f07_noop 'printf "SECRET=1\n" > .env' 'untracked'
 f07_case "chmod-mode" f07_untracked_pre 'chmod 755 note.txt' 'untracked'
+f07_case "tracked-chmod" f07_noop 'chmod 600 app.txt' 'tracked_modes'
 
 # Non-git abort (split stdout/stderr).
 NONGIT="$TMPD/nongit"; mkdir -p "$NONGIT" || exit 2
@@ -1298,7 +1433,9 @@ mkdir -p "$F07_NG_SHIMS" && chmod 700 "$F07_NG_SHIMS" || exit 2
 printf '#!/usr/bin/env bash\nprintf "ng-out\\n"\nexit 1\n' > "$F07_NG_SHIMS/agy"
 printf '#!/usr/bin/env bash\nprintf "ran\\n" > "%s"\n' "$F07_NG_MARKER" > "$F07_NG_SHIMS/codex"
 chmod 755 "$F07_NG_SHIMS/agy" "$F07_NG_SHIMS/codex" || exit 2
-printf 'agy %s\ncodex %s\n' "$(pin_sha256 "$F07_NG_SHIMS/agy")" "$(pin_sha256 "$F07_NG_SHIMS/codex")" > "$F07_NG_PIN" || exit 2
+NG_AGY_H="$(pin_sha256 "$F07_NG_SHIMS/agy")" || exit 2
+NG_CODEX_H="$(pin_sha256 "$F07_NG_SHIMS/codex")" || exit 2
+printf 'agy %s\ncodex %s\n' "$NG_AGY_H" "$NG_CODEX_H" > "$F07_NG_PIN" || exit 2
 F07_NG_FLEET="$TMPD/f07-ng-fleet"
 make_cli_fleet "$F07_NG_FLEET" "$F07_NG_PIN"
 ng_so="$TMPD/f07-ng.out"; ng_se="$TMPD/f07-ng.err"; ng_rc=0
@@ -1325,7 +1462,8 @@ chmod 755 "$SDRIFT_SHIMS/agy"
 exit 1
 EOF
 chmod 755 "$SDRIFT_SHIMS/agy" || exit 2
-printf 'agy %s\n' "$(pin_sha256 "$SDRIFT_SHIMS/agy")" > "$SDRIFT_PIN" || exit 2
+SDRIFT_AGY_H="$(pin_sha256 "$SDRIFT_SHIMS/agy")" || exit 2
+printf 'agy %s\n' "$SDRIFT_AGY_H" > "$SDRIFT_PIN" || exit 2
 SDRIFT_FLEET="$TMPD/sdrift-fleet"
 make_cli_fleet "$SDRIFT_FLEET" "$SDRIFT_PIN"
 sdrift_out="$(cd "$CLEAN_GIT" && env -i PATH="$SDRIFT_SHIMS:$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$SDRIFT_FLEET/tools/agent-cli.sh" anthory "drift" 2>&1)"
@@ -1349,7 +1487,9 @@ exit 1
 EOF
 printf '#!/usr/bin/env bash\nprintf "original-codex\\n"\n' > "$DRIFT_SHIMS/codex"
 chmod 755 "$DRIFT_SHIMS/agy" "$DRIFT_SHIMS/codex" || exit 2
-printf 'agy %s\ncodex %s\n' "$(pin_sha256 "$DRIFT_SHIMS/agy")" "$(pin_sha256 "$DRIFT_SHIMS/codex")" > "$DRIFT_PIN" || exit 2
+DRIFT_AGY_H="$(pin_sha256 "$DRIFT_SHIMS/agy")" || exit 2
+DRIFT_CODEX_H="$(pin_sha256 "$DRIFT_SHIMS/codex")" || exit 2
+printf 'agy %s\ncodex %s\n' "$DRIFT_AGY_H" "$DRIFT_CODEX_H" > "$DRIFT_PIN" || exit 2
 DRIFT_FLEET="$TMPD/drift-fleet"
 make_cli_fleet "$DRIFT_FLEET" "$DRIFT_PIN"
 drift_out="$(cd "$CLEAN_GIT" && env -i PATH="$DRIFT_SHIMS:$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$DRIFT_FLEET/tools/agent-cli.sh" vorenus "drift" 2>&1)"
@@ -1633,33 +1773,76 @@ else
   SKIP=$((SKIP + 1)); echo "SKIP  C05: outside-fleet hardlink creation unavailable"
 fi
 
-echo "==> failing interpreter, exit-code contract & newline sentinel regressions (F08/F10)"
+echo "==> untrusted interpreter, failing gate, exit-code contract & newline sentinel regressions (F08/F10/R2-B1-F08)"
 FAILPY="$TMPD/fail-py"
+FAILPY_HIT="$TMPD/fail-py.hit"
 make_stub_dir "$FAILPY" bash sh sed grep awk jq tr cat env head cut uname dirname basename date stat rm mv ln mktemp printf
-printf '#!/bin/sh\nexit 1\n' > "$FAILPY/python3"; chmod +x "$FAILPY/python3"
+printf '#!/bin/sh\n: > "%s"\nexit 1\n' "$FAILPY_HIT" > "$FAILPY/python3"; chmod +x "$FAILPY/python3" || exit 2
+# R2-B1-F08: user-owned python3 candidate must be rejected with (rule:lib) without ever running it.
+UNTRUST_FLEET="$TMPD/untrustpy-fleet"
+cp -R "$FLEET_FAKE" "$UNTRUST_FLEET" || exit 2
+sed "s|/usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3|$FAILPY/python3|g" \
+  "$BASH_HOOK" > "$UNTRUST_FLEET/hooks/restrict-bash-by-agent.sh" || exit 2
+sed "s|/usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3|$FAILPY/python3|g" \
+  "$WRITE_HOOK" > "$UNTRUST_FLEET/hooks/restrict-mutator-write.sh" || exit 2
+grep -q "$FAILPY/python3" "$UNTRUST_FLEET/hooks/restrict-bash-by-agent.sh" || { echo "FATAL: sed failed on UNTRUST bash hook" >&2; exit 2; }
+grep -q "$FAILPY/python3" "$UNTRUST_FLEET/hooks/restrict-mutator-write.sh" || { echo "FATAL: sed failed on UNTRUST write hook" >&2; exit 2; }
+chmod +x "$UNTRUST_FLEET/hooks/restrict-bash-by-agent.sh" "$UNTRUST_FLEET/hooks/restrict-mutator-write.sh" || exit 2
+for pair in "bash:$UNTRUST_FLEET/hooks/restrict-bash-by-agent.sh" "write:$UNTRUST_FLEET/hooks/restrict-mutator-write.sh"; do
+  pk="${pair%%:*}"; ph="${pair#*:}"
+  rm -f "$FAILPY_HIT" || exit 2
+  [[ ! -e "$FAILPY_HIT" ]] || exit 2
+  up_payload='{"agent_type":"vorenus","tool_input":{"command":"pwd"}}'
+  [[ "$pk" == "write" ]] && up_payload='{"agent_type":"vorenus","tool_input":{"file_path":"/tmp/ok.txt"}}'
+  up_rc=0
+  up_out="$(printf '%s' "$up_payload" | env -i PATH="$FAILPY" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$TEST_BASH" "$ph" 2>&1)" || up_rc=$?
+  if [ "$up_rc" -eq 2 ] && [ ! -e "$FAILPY_HIT" ] && [[ "$up_out" == *'(rule:lib)'* ]]; then
+    PASS=$((PASS + 1)); echo "PASS  R2-B1-F08: $pk hook rejects non-root python3 candidate (rule:lib, decoy untouched)"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL  R2-B1-F08: $pk hook untrusted python3 (exit=$up_rc hit=$([ -e "$FAILPY_HIT" ] && echo YES || echo no) out=[$up_out])"
+  fi
+done
+
+# F08/B3-M2: real trusted python3 executing a failing gate module exits 2 with (rule:internal-error).
+FAILPY_FLEET="$TMPD/failpy-fleet"
+cp -R "$FLEET_FAKE" "$FAILPY_FLEET" || exit 2
+cmp -s "$BASH_HOOK" "$FAILPY_FLEET/hooks/restrict-bash-by-agent.sh" || { cp "$BASH_HOOK" "$FAILPY_FLEET/hooks/restrict-bash-by-agent.sh" || exit 2; }
+cmp -s "$WRITE_HOOK" "$FAILPY_FLEET/hooks/restrict-mutator-write.sh" || { cp "$WRITE_HOOK" "$FAILPY_FLEET/hooks/restrict-mutator-write.sh" || exit 2; }
+chmod +x "$FAILPY_FLEET/hooks/restrict-bash-by-agent.sh" "$FAILPY_FLEET/hooks/restrict-mutator-write.sh" || exit 2
+for mod in bash_gate.py write_gate.py; do
+  cat > "$FAILPY_FLEET/hooks/lib/py/$mod" <<'PY' || exit 2
+import os, sys
+fd = os.open(os.environ["FAILPY_HIT"], os.O_CREAT | os.O_WRONLY, 0o600)
+os.close(fd)
+sys.exit(1)
+PY
+done
+rm -f "$FAILPY_HIT" || exit 2; [[ ! -e "$FAILPY_HIT" ]] || exit 2
 f08_bash_py_rc=0
-printf '%s' '{"agent_type":"mark","tool_input":{"command":"git status"}}' | env -i PATH="$FAILPY" HOME="$TEST_HOME" \
-  TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$TEST_BASH" "$BASH_HOOK" >/dev/null 2>&1 || f08_bash_py_rc=$?
-if [ "$f08_bash_py_rc" -eq 2 ]; then
-  PASS=$((PASS + 1)); echo "PASS  F08: bash hook fails closed when python3 exits 1"
+f08_bash_out="$(printf '%s' '{"agent_type":"vorenus","tool_input":{"command":"pwd"}}' | env -i PATH="$PATH" HOME="$TEST_HOME" \
+  TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" FAILPY_HIT="$FAILPY_HIT" "$TEST_BASH" "$FAILPY_FLEET/hooks/restrict-bash-by-agent.sh" 2>&1)" || f08_bash_py_rc=$?
+if [ "$f08_bash_py_rc" -eq 2 ] && [ -e "$FAILPY_HIT" ] && [[ "$f08_bash_out" == *'(rule:internal-error)'* ]]; then
+  PASS=$((PASS + 1)); echo "PASS  F08: bash hook fails closed when gate exits 1 (decoy invoked, rule:internal-error)"
 else
-  FAIL=$((FAIL + 1)); echo "FAIL  F08: bash hook did not fail closed on failing python3 (exit=$f08_bash_py_rc)"
+  FAIL=$((FAIL + 1)); echo "FAIL  F08: bash hook failing gate (exit=$f08_bash_py_rc hit=$([ -e "$FAILPY_HIT" ] && echo yes || echo no) out=[$f08_bash_out])"
 fi
+rm -f "$FAILPY_HIT" || exit 2; [[ ! -e "$FAILPY_HIT" ]] || exit 2
 f08_write_py_rc=0
-printf '%s' '{"agent_type":"vorenus","tool_input":{"file_path":"/tmp/ok.txt"}}' | env -i PATH="$FAILPY" HOME="$TEST_HOME" \
-  TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$TEST_BASH" "$WRITE_HOOK" >/dev/null 2>&1 || f08_write_py_rc=$?
-if [ "$f08_write_py_rc" -eq 2 ]; then
-  PASS=$((PASS + 1)); echo "PASS  F08: write hook fails closed when python3 exits 1 (attributed)"
+f08_write_out="$(printf '%s' '{"agent_type":"vorenus","tool_input":{"file_path":"/tmp/ok.txt"}}' | env -i PATH="$PATH" HOME="$TEST_HOME" \
+  TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" FAILPY_HIT="$FAILPY_HIT" "$TEST_BASH" "$FAILPY_FLEET/hooks/restrict-mutator-write.sh" 2>&1)" || f08_write_py_rc=$?
+if [ "$f08_write_py_rc" -eq 2 ] && [ -e "$FAILPY_HIT" ] && [[ "$f08_write_out" == *'(rule:internal-error)'* ]]; then
+  PASS=$((PASS + 1)); echo "PASS  F08: write hook fails closed when gate exits 1 (attributed, rule:internal-error)"
 else
-  FAIL=$((FAIL + 1)); echo "FAIL  F08: write hook did not fail closed on failing python3 (exit=$f08_write_py_rc)"
+  FAIL=$((FAIL + 1)); echo "FAIL  F08: write hook failing gate (exit=$f08_write_py_rc hit=$([ -e "$FAILPY_HIT" ] && echo yes || echo no) out=[$f08_write_out])"
 fi
+rm -f "$FAILPY_HIT" || exit 2; [[ ! -e "$FAILPY_HIT" ]] || exit 2
 f08_write_main_rc=0
-printf '%s' '{"tool_input":{"file_path":"/tmp/ok.txt"}}' | env -i PATH="$FAILPY" HOME="$TEST_HOME" \
-  TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$TEST_BASH" "$WRITE_HOOK" >/dev/null 2>&1 || f08_write_main_rc=$?
-if [ "$f08_write_main_rc" -eq 2 ]; then
-  PASS=$((PASS + 1)); echo "PASS  F08: write hook fails closed when python3 exits 1 (unattributed)"
+f08_write_main_out="$(printf '%s' '{"tool_input":{"file_path":"/tmp/ok.txt"}}' | env -i PATH="$PATH" HOME="$TEST_HOME" \
+  TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" FAILPY_HIT="$FAILPY_HIT" "$TEST_BASH" "$FAILPY_FLEET/hooks/restrict-mutator-write.sh" 2>&1)" || f08_write_main_rc=$?
+if [ "$f08_write_main_rc" -eq 2 ] && [ -e "$FAILPY_HIT" ] && [[ "$f08_write_main_out" == *'(rule:internal-error)'* ]]; then
+  PASS=$((PASS + 1)); echo "PASS  F08: write hook fails closed when gate exits 1 (unattributed, rule:internal-error)"
 else
-  FAIL=$((FAIL + 1)); echo "FAIL  F08: write hook did not fail closed on failing python3 unattributed (exit=$f08_write_main_rc)"
+  FAIL=$((FAIL + 1)); echo "FAIL  F08: write hook failing gate unattributed (exit=$f08_write_main_rc hit=$([ -e "$FAILPY_HIT" ] && echo yes || echo no) out=[$f08_write_main_out])"
 fi
 
 # F08/F10: BOTH Bash and Write wrappers accept ONLY helper exit 10 as allow.
@@ -1821,6 +2004,103 @@ xt "F03 control: anthory git add -u allowed" "anthory" "git add -u" 0 ""
 xt "F03 control: anthory git clean -fdx allowed" "anthory" "git clean -fdx" 0 ""
 xt "F03 control: anthory git rebase -X theirs main allowed" "anthory" "git rebase -X theirs main" 0 ""
 
+# --- Post-Grill residual allowlist bypass regressions (B4-B10, M5) ---
+xt "B4: anthory git clone -qc core.fsmonitor denied" "anthory" "git clone -qc core.fsmonitor=/tmp/evil repo dir" 2 "rule:allowlist"
+xt "B4: anthory git clone -vc core.sshCommand denied" "anthory" "git clone -vc core.sshCommand=sh repo dir" 2 "rule:allowlist"
+xt "B5: anthory git merge --strategy=evil denied" "anthory" "git merge --strategy=evil main" 2 "rule:allowlist"
+xt "B5: anthory git merge -s evil denied" "anthory" "git merge -s evil main" 2 "rule:allowlist"
+xt "B5: anthory git rebase -s evil denied" "anthory" "git rebase -s evil main" 2 "rule:allowlist"
+xt "B5: anthory git pull -s evil denied" "anthory" "git pull -s evil origin main" 2 "rule:allowlist"
+xt "B5: anthory git cherry-pick --strategy=evil denied" "anthory" "git cherry-pick --strategy=evil abcdef" 2 "rule:allowlist"
+xt "B5: anthory git revert --strategy=evil denied" "anthory" "git revert --strategy=evil abcdef" 2 "rule:allowlist"
+xt "B5 control: anthory git merge --strategy=ort allowed" "anthory" "git merge --strategy=ort main" 0 ""
+xt "B5 control: anthory git cherry-pick -s allowed" "anthory" "git cherry-pick -s abcdef" 0 ""
+xt "B5 control: anthory git revert -s allowed" "anthory" "git revert -s abcdef" 0 ""
+xt "B6: vorenus go test -ldflags -extld=sh denied" "vorenus" 'go test -ldflags="-linkmode=external -extld=sh" .' 2 "rule:allowlist"
+xt "B6: vorenus go test -ldflags -o /abs/path denied" "vorenus" 'go test -ldflags="-o /abs/path" .' 2 "rule:allowlist"
+xt "B6: vorenus go test -gcflags -cpuprofile /abs/path denied" "vorenus" 'go test -gcflags="-cpuprofile /abs/path" .' 2 "rule:allowlist"
+xt "B6: vorenus go test -mod=mod denied" "vorenus" "go test -mod=mod ." 2 "rule:allowlist"
+xt "B6 control: vorenus go test -v -run=TestFoo/sub -mod=readonly ./... allowed" "vorenus" "go test -v -run=TestFoo/sub -mod=readonly ./..." 0 ""
+xt "B7: vorenus pytest --debug=hooks/restrict-bash-by-agent.sh denied" "vorenus" "pytest --debug=hooks/restrict-bash-by-agent.sh" 2 "rule:allowlist"
+xt "B7: vorenus pytest --debug out.log denied" "vorenus" "pytest --debug out.log" 2 "rule:allowlist"
+xt "B7: vorenus pytest --cov-report=html:/tmp/out denied" "vorenus" "pytest --cov-report=html:/tmp/out" 2 "rule:allowlist"
+xt "B7 control: vorenus pytest -q -p no:cacheprovider tests/ allowed" "vorenus" "pytest -q -p no:cacheprovider tests/" 0 ""
+xt "B8: vorenus cargo test -qZ unstable-options denied" "vorenus" "cargo test -qZ unstable-options" 2 "rule:allowlist"
+xt "B8: vorenus cargo test --target-dir=hooks denied" "vorenus" "cargo test --target-dir=hooks" 2 "rule:allowlist"
+xt "B9: anthory git rebase -i HEAD~1 denied" "anthory" "git rebase -i HEAD~1" 2 "rule:allowlist"
+xt "B9: anthory git pull --rebase=interactive denied" "anthory" "git pull --rebase=interactive" 2 "rule:allowlist"
+xt "B9: anthory git pull -r=interactive denied" "anthory" "git pull -r=interactive" 2 "rule:allowlist"
+xt "B10: vorenus unisolated python3 -m json.tool denied" "vorenus" "python3 -m json.tool package.json" 2 "rule:allowlist"
+xt "M5: anthory git commit --no-verify denied" "anthory" "git commit --no-verify -m x" 2 "rule:allowlist"
+xt "M5: anthory git commit -n denied" "anthory" "git commit -n -m x" 2 "rule:allowlist"
+xt "M5: anthory git push --no-verify denied" "anthory" "git push --no-verify origin main" 2 "rule:allowlist"
+xt "M5 control: anthory git push -n origin main allowed" "anthory" "git push -n origin main" 0 ""
+
+# --- Codex audit Batch 1 parser & terminator regressions (B1-H5/H6, M2/M3/M4, L1) ---
+xt "B1-H5: anthory git commit -m -- --no-verify denied" "anthory" "git commit -m -- --no-verify" 2 "rule:allowlist"
+xt "B1-H5: anthory git push -o -- --no-verify denied" "anthory" "git push -o -- --no-verify origin main" 2 "rule:allowlist"
+xt "B1-H5: anthory git merge -m -- --strategy=custom denied" "anthory" "git merge -m -- --strategy=custom main" 2 "rule:allowlist"
+xt "B1-H5: anthory git clone -o -- --config denied" "anthory" "git clone -o -- --config core.fsmonitor=sh src" 2 "rule:allowlist"
+xt "B1-H5 control: anthory git commit -m -- allowed" "anthory" "git commit -m --" 0 ""
+xt "B1-H6: vorenus go test -test.tags -o report.test denied" "vorenus" "go test -test.tags -o report.test ." 2 "rule:allowlist"
+xt "B1-H6: vorenus go test -test.tags -coverprofile denied" "vorenus" "go test -test.tags -coverprofile=out.txt ." 2 "rule:allowlist"
+xt "B1-H6: vorenus go test -test.tags -exec=echo denied" "vorenus" "go test -test.tags -exec=echo ." 2 "rule:allowlist"
+xt "B1-M2: anthory git rebase -Xours main allowed" "anthory" "git rebase -Xours main" 0 ""
+xt "B1-M2: anthory git rebase -Xtheirs main allowed" "anthory" "git rebase -Xtheirs main" 0 ""
+xt "B1-M2: anthory git merge -Xours topic allowed" "anthory" "git merge -Xours topic" 0 ""
+xt "B1-M2: anthory git commit -mnice allowed" "anthory" "git commit -mnice" 0 ""
+xt "B1-M2: anthory git clone -btopic repo allowed" "anthory" "git clone -btopic repo" 0 ""
+xt "B1-M2: anthory git pull -rfalse allowed" "anthory" "git pull -rfalse" 0 ""
+xt "B1-M2: anthory git pull -rmerges allowed" "anthory" "git pull -rmerges" 0 ""
+xt "B1-M2: anthory git merge -s=ort main denied" "anthory" "git merge -s=ort main" 2 "rule:allowlist"
+xt "B1-M3: vorenus go test -shuffle=on allowed" "vorenus" "go test -shuffle=on ./..." 0 ""
+xt "B1-M3: vorenus go test -shuffle=off allowed" "vorenus" "go test -shuffle=off" 0 ""
+xt "B1-M3: vorenus go test -shuffle=42 allowed" "vorenus" "go test -shuffle=42" 0 ""
+xt "B1-M3: vorenus go test -shuffle=true denied" "vorenus" "go test -shuffle=true" 2 "rule:allowlist"
+xt "B1-M4: vorenus pytest --cov-report html:/tmp/out denied" "vorenus" "pytest --cov-report html:/tmp/out" 2 "rule:allowlist"
+xt "B1-M4: vorenus pytest --cov-report xml:../out denied" "vorenus" "pytest --cov-report xml:../out" 2 "rule:allowlist"
+xt "B1-M4: vorenus python3 -m pytest --cov-report xml:/tmp/r.xml denied" "vorenus" "python3 -m pytest --cov-report xml:/tmp/r.xml" 2 "rule:allowlist"
+xt "B1-M4 control: vorenus pytest --cov-report xml:out.xml allowed" "vorenus" "pytest --cov-report xml:out.xml" 0 ""
+xt "B1-L1: vorenus cargo test -- --target-dir cache allowed" "vorenus" "cargo test -- --target-dir cache" 0 ""
+xt "B1-L1: vorenus cargo test -- --out-dir=report allowed" "vorenus" "cargo test -- --out-dir=report" 0 ""
+xt "B1-L1: vorenus cargo test -- --target-dir /tmp/out denied" "vorenus" "cargo test -- --target-dir /tmp/out" 2 "rule:allowlist"
+
+# --- Round-2 Batch 1 / Batch 3 F01 paired parser regressions ---
+xt "R2-B1-F01: vorenus git diff -U --output=out denied" "vorenus" "git diff -U --output=out" 2 "rule:allowlist"
+xt "R2-B1-F01: vorenus git diff --unified --output=out denied" "vorenus" "git diff --unified --output=out" 2 "rule:allowlist"
+xt "R2-B1-F01: vorenus git log --pretty --output=out denied" "vorenus" "git log --pretty --output=out" 2 "rule:allowlist"
+xt "R2-B1-F01: vorenus git show --pretty --output=out denied" "vorenus" "git show --pretty --output=out HEAD" 2 "rule:allowlist"
+xt "R2-B1-F01 control: vorenus git log --pretty allowed" "vorenus" "git log --pretty" 0 ""
+xt "R2-B1-F01 control: vorenus git diff -U allowed" "vorenus" "git diff -U" 0 ""
+xt "R2-B1-F01 control: vorenus git diff -U3 allowed" "vorenus" "git diff -U3" 0 ""
+xt "R2-B1-F01 control: vorenus git diff --unified=3 allowed" "vorenus" "git diff --unified=3" 0 ""
+xt "R2-B1-F02: anthory git commit --branch --no-verify denied" "anthory" "git commit --branch --no-verify -m x" 2 "rule:allowlist"
+xt "R2-B1-F02: anthory git merge --squash --strategy=evil denied" "anthory" "git merge --squash --strategy=evil main" 2 "rule:allowlist"
+xt "R2-B1-F02: anthory git pull --squash --strategy=evil denied" "anthory" "git pull --squash --strategy=evil origin main" 2 "rule:allowlist"
+xt "R2-B1-F02 control: anthory git rebase --skip allowed" "anthory" "git rebase --skip" 0 ""
+xt "R2-B1-F02 control: anthory git init --shared allowed" "anthory" "git init --shared" 0 ""
+xt "R2-B1-F10: anthory git commit -uno -m ok allowed" "anthory" "git commit -uno -m ok" 0 ""
+xt "R2-B1-F10: anthory git commit -unormal -m ok allowed" "anthory" "git commit -unormal -m ok" 0 ""
+xt "R2-B1-F10: anthory git pull -r=merges denied" "anthory" "git pull -r=merges" 2 "rule:allowlist"
+xt "R2-B1-F10: anthory git switch -qc feat/x denied" "anthory" "git switch -qc feat/x" 2 "rule:allowlist"
+xt "R2-B1-F11: vorenus pytest --cov-report @args.txt denied" "vorenus" "pytest --cov-report @args.txt" 2 "rule:allowlist"
+xt "R2-B1-F11: vorenus python3 -m pytest --cov-report @args.txt denied" "vorenus" "python3 -m pytest --cov-report @args.txt" 2 "rule:allowlist"
+xt "R2-B1-F11: vorenus pytest --cov-report -o denied" "vorenus" "pytest --cov-report -o" 2 "rule:allowlist"
+xt "R2-B1-F11: vorenus pytest --cov-report html:ok.html --cov-report xml:../bad denied" "vorenus" "pytest --cov-report html:ok.html --cov-report xml:../bad" 2 "rule:allowlist"
+xt "R2-B1-F12 control: vorenus pytest --cov-report= allowed" "vorenus" "pytest --cov-report=" 0 ""
+xt "R2-B1-F12: vorenus pytest --cov-report bare denied" "vorenus" "pytest --cov-report" 2 "rule:allowlist"
+xt "R2-B1-F13 control: vorenus go test -shuffle=+42 . allowed" "vorenus" "go test -shuffle=+42 ." 0 ""
+xt "R2-B1-F13 control: vorenus go test -shuffle=9223372036854775807 . allowed" "vorenus" "go test -shuffle=9223372036854775807 ." 0 ""
+xt "R2-B1-F13 control: vorenus go test -shuffle=-9223372036854775808 . allowed" "vorenus" "go test -shuffle=-9223372036854775808 ." 0 ""
+xt "R2-B1-F13: vorenus go test -shuffle=9223372036854775808 . denied" "vorenus" "go test -shuffle=9223372036854775808 ." 2 "rule:allowlist"
+xt "R2-B1-F13: vorenus go test -shuffle=-9223372036854775809 . denied" "vorenus" "go test -shuffle=-9223372036854775809 ." 2 "rule:allowlist"
+xt "R2-B3-F01 control: vorenus go test -test.run=Foo -test.v -test.shuffle=on . allowed" "vorenus" "go test -test.run=Foo -test.v -test.shuffle=on ." 0 ""
+xt "R2-B3-F01: vorenus go test -test.mod=readonly . denied" "vorenus" "go test -test.mod=readonly ." 2 "rule:allowlist"
+xt "R2-B3-F01: vorenus go test -test.cover . denied" "vorenus" "go test -test.cover ." 2 "rule:allowlist"
+xt "R2-B1-F14 control: vorenus cargo test -FZIP allowed" "vorenus" "cargo test -FZIP" 0 ""
+xt "R2-B1-F14 control: vorenus cargo test -qFZIP allowed" "vorenus" "cargo test -qFZIP" 0 ""
+xt "R2-B1-F14: vorenus cargo test -F -Z unstable-options denied" "vorenus" "cargo test -F -Z unstable-options" 2 "rule:allowlist"
+
 echo "==> payload .cwd forwarding & symlink rejection regressions (F11)"
 f11t() {
   local desc="$1" proc_cwd="$2" payload_cwd="$3" cmd="$4" exp="$5" want_rule="$6" rc payload out
@@ -1871,6 +2151,347 @@ f23t "F23: unset HOME denies main-session ordinary write" \
   '{"tool_input":{"file_path":"/tmp/other-app/ok.txt"}}' 0
 f23t "F23: relative HOME denies write" \
   '{"agent_type":"vorenus","tool_input":{"file_path":"/tmp/other-app/ok.txt"}}' 1
+
+# M1: Bash gate HOME unset/relative parity with Write gate
+for m1_mode in unset rel; do
+  m1_home_arg=()
+  if [[ "$m1_mode" == "rel" ]]; then m1_home_arg=(HOME="relative/dir"); fi
+  m1_out="$(printf '%s' '{"agent_type":"vorenus","tool_input":{"command":"git status"}}' | env -i PATH="$PATH" ${m1_home_arg[@]+"${m1_home_arg[@]}"} TMPDIR="$TMPD" \
+    CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$TEST_BASH" "$FAKE_FLEET/hooks/restrict-bash-by-agent.sh" 2>&1)"
+  m1_rc=$?
+  if [ "$m1_rc" -eq 2 ] && printf '%s' "$m1_out" | grep -q 'rule:env-home'; then
+    PASS=$((PASS + 1)); echo "PASS  M1: $m1_mode HOME denies bash gate (rule:env-home)"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL  M1: $m1_mode HOME bash gate (exit=$m1_rc, want=2, rule:env-home) :: $(printf '%s' "$m1_out" | tr '\n' ' | ')"
+  fi
+done
+
+# M2: Bash gate preserves rule:field-conflict
+m2_out="$(printf '%s' '{"agent_type":"vorenus","subagentType":"mark","tool_input":{"command":"git status"}}' | "${HOOK_ENV[@]}" \
+  "$TEST_BASH" "$FAKE_FLEET/hooks/restrict-bash-by-agent.sh" 2>&1)"
+m2_rc=$?
+if [ "$m2_rc" -eq 2 ] && printf '%s' "$m2_out" | grep -q 'rule:field-conflict'; then
+  PASS=$((PASS + 1)); echo "PASS  M2: bash gate preserves rule:field-conflict"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  M2: bash gate field-conflict (exit=$m2_rc, want=2, rule:field-conflict) :: $(printf '%s' "$m2_out" | tr '\n' ' | ')"
+fi
+
+# B2 & B3: non-existent env firmlink targets, pw_dir protection, expanded host control plane, and skills symlink safety
+echo "==> write gate B2/B3 residual protections"
+b2_check() {
+  local desc="$1" env_k="$2" env_v="$3" fpath="$4" want_rc="$5" want_rule="${6:-rule:self-protect}" out rc so="$TMPD/b2.out" se="$TMPD/b2.err"
+  local real_fpath
+  if [[ "$(uname)" != "Darwin" ]]; then
+    SKIP=$((SKIP + 1)); echo "SKIP  $desc (APFS Data-volume alias check is Darwin-only)"
+    return
+  fi
+  if ! real_fpath="$(python3 -I -B -c '
+import os, sys
+rp = os.path.realpath(sys.argv[1])
+if not os.path.isdir("/System/Volumes/Data") or not rp.startswith("/"):
+    sys.exit(3)
+anc = rp
+while not os.path.exists(anc):
+    parent = os.path.dirname(anc)
+    if parent == anc:
+        sys.exit(4)
+    anc = parent
+data_anc = "/System/Volumes/Data" + anc
+if not os.path.exists(data_anc):
+    sys.exit(5)
+s1, s2 = os.stat(anc), os.stat(data_anc)
+if (s1.st_dev, s1.st_ino) != (s2.st_dev, s2.st_ino):
+    sys.exit(6)
+print("/System/Volumes/Data" + rp)
+' "$fpath")"; then
+    FAIL=$((FAIL + 1)); echo "FAIL  $desc (APFS alias verification failed for $fpath)"
+    return
+  fi
+  if [[ -z "$real_fpath" || "$real_fpath" != /System/Volumes/Data/* ]]; then
+    FAIL=$((FAIL + 1)); echo "FAIL  $desc (expected APFS Data alias on Darwin, got: $real_fpath)"
+    return
+  fi
+  fpath="$real_fpath"
+  rc=0
+  printf '%s' "$(jq -nc --arg p "$fpath" '{agent_type:"vorenus", tool_input:{file_path:$p}}')" | \
+    env -i PATH="$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$env_k=$env_v" \
+    "$TEST_BASH" "$WRITE_HOOK" >"$so" 2>"$se" || rc=$?
+  if [ "$rc" -eq "$want_rc" ] \
+     && grep -Fq "($want_rule)" "$se" \
+     && jq -se --arg r "($want_rule)" 'length == 1 and .[0].hookSpecificOutput.permissionDecision == "deny" and (.[0].hookSpecificOutput.permissionDecisionReason | contains($r))' "$so" >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "PASS  $desc"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL  $desc (exit=$rc, want=$want_rc ($want_rule), fpath=$fpath) :: out=[$(cat "$so")] err=[$(cat "$se")]"
+  fi
+}
+b2_check "B2: non-existent ZDOTDIR/.zshenv denied" "ZDOTDIR" "$TMPD/no-such-zdot" "$TMPD/no-such-zdot/.zshenv" 2 "rule:self-protect"
+b2_check "B2: non-existent GIT_CONFIG_GLOBAL denied" "GIT_CONFIG_GLOBAL" "$TMPD/no-such-gitcfg" "$TMPD/no-such-gitcfg" 2 "rule:self-protect"
+b2_check "B2: non-existent XDG_CONFIG_HOME/git/config denied" "XDG_CONFIG_HOME" "$TMPD/no-such-xdg" "$TMPD/no-such-xdg/git/config" 2 "rule:self-protect"
+b2_check "B2: non-existent CLAUDE_CONFIG_DIR/settings.json denied" "CLAUDE_CONFIG_DIR" "$TMPD/no-such-ccdir" "$TMPD/no-such-ccdir/settings.json" 2 "rule:self-protect"
+
+# B1-M1 / R2-B1-F09: /dev/null sentinel variants on ZDOTDIR, XDG_CONFIG_HOME, CLAUDE_CONFIG_DIR/, and HOME.
+for kv in "ZDOTDIR=/dev/null" "ZDOTDIR=//dev/null" "XDG_CONFIG_HOME=/dev/null" "CLAUDE_CONFIG_DIR=/dev/null/" "HOME=/dev/null"; do
+  k="${kv%%=*}"; v="${kv#*=}"
+  if [[ "$k" == "HOME" ]]; then
+    m1_out="$(printf '%s' "$(jq -nc --arg p "$TMPD/ordinary-devnull.txt" '{agent_type:"vorenus", tool_input:{file_path:$p}}')" | \
+      env -i PATH="$PATH" HOME="$v" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" \
+      "$TEST_BASH" "$WRITE_HOOK" 2>&1)"
+  else
+    m1_out="$(printf '%s' "$(jq -nc --arg p "$TMPD/ordinary-devnull.txt" '{agent_type:"vorenus", tool_input:{file_path:$p}}')" | \
+      env -i PATH="$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" "$k=$v" \
+      "$TEST_BASH" "$WRITE_HOOK" 2>&1)"
+  fi
+  m1_rc=$?
+  if [ "$m1_rc" -eq 0 ]; then
+    PASS=$((PASS + 1)); echo "PASS  B1-M1/F09: $k=$v allows ordinary write"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL  B1-M1/F09: $k=$v (rc=$m1_rc) :: $(printf '%s' "$m1_out" | tr '\n' ' | ')"
+  fi
+done
+
+# B1-M5: relative CLAUDE_CONFIG_DIR resolves against payload cwd.
+m5_out="$(printf '%s' "$(jq -nc --arg p "$TMPD/local-cfg/settings.json" --arg c "$TMPD" '{agent_type:"vorenus", cwd:$c, tool_input:{file_path:$p}}')" | \
+  env -i PATH="$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="local-cfg" \
+  "$TEST_BASH" "$WRITE_HOOK" 2>&1)"
+m5_rc=$?
+if [ "$m5_rc" -eq 2 ] && [[ "$m5_out" == *'(rule:self-protect)'* ]]; then
+  PASS=$((PASS + 1)); echo "PASS  B1-M5: relative CLAUDE_CONFIG_DIR protects cwd/local-cfg/settings.json"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  B1-M5: relative CLAUDE_CONFIG_DIR (rc=$m5_rc) :: $(printf '%s' "$m5_out" | tr '\n' ' | ')"
+fi
+
+# B1-H2 / R2-B3-F02: unpruned hard-link scan catches .codex/plugins and .grok/sessions hard links with exact (rule:self-protect).
+mkdir -p "$TEST_HOME/.codex/plugins/demo" "$TEST_HOME/.grok/sessions" || exit 2
+: > "$TEST_HOME/.codex/plugins/demo/command.py"
+: > "$TEST_HOME/.grok/sessions/s.json"
+ln -f "$TEST_HOME/.codex/plugins/demo/command.py" "$TMPD/codex-plugin-hl.py" || exit 2
+ln -f "$TEST_HOME/.grok/sessions/s.json" "$TMPD/grok-session-hl.json" || exit 2
+python3 -I -B -c '
+import os, sys
+for a, b in ((sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])):
+    sa, sb = os.stat(a), os.stat(b)
+    assert (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino) and sa.st_nlink >= 2
+' "$TEST_HOME/.codex/plugins/demo/command.py" "$TMPD/codex-plugin-hl.py" \
+  "$TEST_HOME/.grok/sessions/s.json" "$TMPD/grok-session-hl.json" || { echo "FATAL: hard-link identity setup failed" >&2; exit 2; }
+wt_rule "B1-H2: hard link to .codex/plugins/demo/command.py denied (self-protect)" "vorenus" "$TMPD/codex-plugin-hl.py" 2 "rule:self-protect"
+wt_rule "B1-H2: hard link to .grok/sessions/s.json denied (self-protect)" "vorenus" "$TMPD/grok-session-hl.json" 2 "rule:self-protect"
+
+# R2-B1-F03..F06, F09 & R2-B3-F02/F03: deterministic write_gate unit checks with pw_dir isolated to $TEST_HOME.
+if python3 -I -B - "$REPO_ROOT/hooks/lib/py" "$TMPD" <<'PY'
+import io, json, os, pwd, sys, time
+from unittest import mock
+
+py_dir, tmpd = sys.argv[1], sys.argv[2]
+sys.path.insert(0, py_dir)
+import write_gate as wg
+
+iso_home = os.path.join(tmpd, "wg-iso-home")
+iso_claude = os.path.join(iso_home, ".claude")
+iso_fleet = os.path.join(iso_claude, "agents")
+os.makedirs(os.path.join(iso_fleet, "config"), exist_ok=True)
+os.makedirs(os.path.join(iso_fleet, "hooks"), exist_ok=True)
+os.makedirs(os.path.join(iso_fleet, "tools"), exist_ok=True)
+with open(os.path.join(iso_fleet, "config", "agent-contract.tsv"), "w", encoding="utf-8") as fh:
+    fh.write("vorenus|Read, Write, Edit, Bash|inherit|GO|executor\n")
+fake_pw = pwd.struct_passwd(("t", "x", os.getuid(), os.getgid(), "t", iso_home, "/bin/sh"))
+
+def invoke_wg(path_arg, env_extra=None):
+    payload = json.dumps({"agent_type": "vorenus", "tool_input": {"file_path": path_arg}}).encode("utf-8")
+    env = {"HOME": iso_home, "CLAUDE_CONFIG_DIR": iso_claude, "PATH": os.environ["PATH"]}
+    if env_extra:
+        env.update(env_extra)
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with mock.patch.dict(os.environ, env, clear=True), \
+         mock.patch.object(pwd, "getpwuid", return_value=fake_pw), \
+         mock.patch.object(wg, "read_stdin_bytes", return_value=payload), \
+         mock.patch.object(sys, "stdout", out_buf), \
+         mock.patch.object(sys, "stderr", err_buf):
+        rc = wg.main([iso_fleet])
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+# R2-B3-F02 control: unrelated writable hard link is allowed.
+unrel_a = os.path.join(tmpd, "unrel-a.txt")
+unrel_b = os.path.join(tmpd, "unrel-b.txt")
+with open(unrel_a, "w", encoding="utf-8") as fh:
+    fh.write("ok\n")
+os.link(unrel_a, unrel_b)
+rc, _o, _e = invoke_wg(unrel_b)
+assert rc == 10, f"unrelated hard link rejected: rc={rc} err={_e}"
+
+# R2-B1-F03: physical Claude skills directory IS scanned for hard links.
+phys_skills = os.path.join(iso_claude, "skills")
+os.makedirs(phys_skills, exist_ok=True)
+sk_secret = os.path.join(phys_skills, "s.md")
+sk_alias = os.path.join(tmpd, "sk-alias.md")
+with open(sk_secret, "w", encoding="utf-8") as fh:
+    fh.write("skill\n")
+os.link(sk_secret, sk_alias)
+rc, _o, err = invoke_wg(sk_alias)
+assert rc == 2 and "(rule:self-protect)" in err, f"physical skills hard link missed: rc={rc} err={err}"
+
+# R2-B1-F04: Step 2 skips only scanned (st_dev, st_ino), never folded name alone.
+upper_dir = os.path.join(iso_fleet, "UPPER_ONLY")
+os.makedirs(upper_dir, exist_ok=True)
+upper_md = os.path.join(upper_dir, "x.md")
+upper_alias = os.path.join(tmpd, "upper-alias.md")
+with open(upper_md, "w", encoding="utf-8") as fh:
+    fh.write("md\n")
+os.link(upper_md, upper_alias)
+real_cf = wg._cf
+orig_stat = os.stat
+def fake_stat_distinct(p, *args, **kwargs):
+    return orig_stat(p, *args, **kwargs)
+# Verify case-sensitive skip_dir_ids contract directly with distinct fake inodes.
+t_id = (os.stat(upper_md).st_dev, os.stat(upper_md).st_ino)
+found_upper = wg._scan_dir_tree([iso_fleet], t_id, time.monotonic() + 5.0, set(), md_only=True, skip_dir_ids={(999, 999)})
+assert found_upper is True, "Step 2 should scan unscanned directory even if name matches"
+orig_scandir = os.scandir
+class _FakeEntry:
+    def __init__(self, name, path, ino, dev, is_d):
+        self.name = name
+        self.path = path
+        self._ino = ino
+        self._dev = dev
+        self._is_d = is_d
+    def is_symlink(self): return False
+    def is_dir(self, follow_symlinks=False): return self._is_d
+    def inode(self): return self._ino
+    def stat(self, follow_symlinks=False):
+        return type("S", (), {"st_dev": self._dev, "st_ino": self._ino, "st_mode": 0o040755 if self._is_d else 0o100644})()
+class _FakeCtx:
+    def __init__(self, items): self._items = items
+    def __enter__(self): return iter(self._items)
+    def __exit__(self, *a): return False
+def fake_cs_scandir(d):
+    if d == "/cs-fleet":
+        return _FakeCtx([_FakeEntry("tools", "/cs-fleet/tools", 10, 1, True), _FakeEntry("TOOLS", "/cs-fleet/TOOLS", 20, 1, True)])
+    if d == "/cs-fleet/TOOLS":
+        return _FakeCtx([_FakeEntry("test.md", "/cs-fleet/TOOLS/test.md", 30, 1, False)])
+    return _FakeCtx([])
+def fake_cs_stat(p):
+    return type("S", (), {"st_dev": 1, "st_ino": 1, "st_mode": 0o040755})()
+with mock.patch.object(os, "scandir", side_effect=fake_cs_scandir), \
+     mock.patch.object(os, "stat", side_effect=fake_cs_stat):
+    hit = wg._scan_dir_tree(["/cs-fleet"], (1, 30), time.monotonic() + 5.0, set(), md_only=True, skip_dir_ids={(1, 10)})
+assert hit is True, "case-sensitive TOOLS/test.md skipped due to folded name collision!"
+
+# R2-B1-F05: dangling symlink destination on fleet hooks/ and home .codex/config.toml denied directly.
+dangling_hooks_dst = os.path.join(tmpd, "dangling-fleet-hooks-dst")
+dangling_fleet_link = os.path.join(iso_fleet, "tools")
+os.rmdir(dangling_fleet_link)
+os.symlink(os.path.relpath(dangling_hooks_dst, iso_fleet), dangling_fleet_link)
+rc, _o, err = invoke_wg(dangling_hooks_dst)
+assert rc == 2 and "(rule:self-protect)" in err, f"dangling fleet root target missed: rc={rc} err={err}"
+
+codex_dir = os.path.join(iso_home, ".codex")
+os.makedirs(codex_dir, exist_ok=True)
+dangling_codex_dst = os.path.join(tmpd, "dangling-codex-cfg-dst")
+os.symlink(dangling_codex_dst, os.path.join(codex_dir, "config.toml"))
+rc, _o, err = invoke_wg(dangling_codex_dst)
+assert rc == 2 and "(rule:self-protect)" in err, f"dangling .codex/config.toml target missed: rc={rc} err={err}"
+
+# R2-B1-F06: mid-enumeration deadline raises HardlinkTimeoutError and emits (rule:hardlink-timeout).
+wide_dir = os.path.join(tmpd, "wide-dir")
+os.makedirs(wide_dir, exist_ok=True)
+for idx in range(300):
+    with open(os.path.join(wide_dir, f"f{idx}.txt"), "w", encoding="utf-8") as fh:
+        fh.write("x")
+ticks = [0.0, 0.0, 0.0, 999.0]
+def fake_mono():
+    return ticks.pop(0) if len(ticks) > 1 else ticks[0]
+try:
+    with mock.patch.object(time, "monotonic", side_effect=fake_mono):
+        wg._scan_dir_tree([wide_dir], (99, 99), 10.0, set())
+    raise AssertionError("expected HardlinkTimeoutError mid-enumeration")
+except wg.HardlinkTimeoutError:
+    pass
+with mock.patch.object(wg, "_hardlink_hits_protected", side_effect=wg.HardlinkTimeoutError("boom")):
+    rc, _o, err = invoke_wg(unrel_b)
+assert rc == 2 and "(rule:hardlink-timeout)" in err, f"expected rule:hardlink-timeout, got rc={rc} err={err}"
+
+# R2-B1-F09: //dev/null is sentinel; /var/../dev/null is NOT sentinel on macOS.
+assert wg._is_devnull_sentinel("//dev/null") is True
+assert wg._is_devnull_sentinel("/dev/null/") is True
+assert wg._is_devnull_sentinel("/dev/null ") is False
+if sys.platform == "darwin" and os.path.islink("/var"):
+    assert wg._is_devnull_sentinel("/var/../dev/null") is False
+PY
+then
+  PASS=$((PASS + 1)); echo "PASS  R2-B1-F03..F06,F09 & R2-B3-F02: write_gate unit checks (unrelated control, physical skills, case-sensitive TOOLS, dangling roots, mid-dir timeout, devnull)"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  R2-B1-F03..F06,F09 & R2-B3-F02: write_gate unit checks failed"
+fi
+
+# B1-H3: dangling symlink target of protected settings.json is denied directly.
+DANGLING_CFG="$TMPD/dangling-claude"
+DANGLING_DST="$TMPD/dangling-absent-dir/config.json"
+mkdir -p "$DANGLING_CFG" || exit 2
+ln -sfn "$DANGLING_DST" "$DANGLING_CFG/settings.json" || exit 2
+h3_out="$(printf '%s' "$(jq -nc --arg p "$DANGLING_DST" '{agent_type:"vorenus", tool_input:{file_path:$p}}')" | \
+  env -i PATH="$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$DANGLING_CFG" \
+  "$TEST_BASH" "$WRITE_HOOK" 2>&1)"
+h3_rc=$?
+if [ "$h3_rc" -eq 2 ] && [[ "$h3_out" == *'rule:self-protect'* ]]; then
+  PASS=$((PASS + 1)); echo "PASS  B1-H3: direct write to dangling protected settings.json target denied"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  B1-H3: dangling settings.json target (rc=$h3_rc) :: $(printf '%s' "$h3_out" | tr '\n' ' | ')"
+fi
+
+# B1-H4: Darwin Unicode NFC vs NFD equivalence on absent env-configured path.
+if [[ "$(uname)" == "Darwin" ]]; then
+  NFC_DIR="$(python3 -I -B -c 'import os, sys; print(os.path.realpath(sys.argv[1]) + "/audit-caf\u00e9")' "$TMPD")" || exit 2
+  NFD_FILE="$(python3 -I -B -c 'import sys; print("/System/Volumes/Data" + sys.argv[1].replace("\u00e9", "e\u0301") + "/.zshenv")' "$NFC_DIR")" || exit 2
+  h4_out="$(printf '%s' "$(jq -nc --arg p "$NFD_FILE" '{agent_type:"vorenus", tool_input:{file_path:$p}}')" | \
+    env -i PATH="$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" ZDOTDIR="$NFC_DIR" \
+    "$TEST_BASH" "$WRITE_HOOK" 2>&1)"
+  h4_rc=$?
+  if [ "$h4_rc" -eq 2 ] && [[ "$h4_out" == *'rule:self-protect'* ]]; then
+    PASS=$((PASS + 1)); echo "PASS  B1-H4: Darwin NFD spelling matches NFC ZDOTDIR/.zshenv"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL  B1-H4: Darwin NFD vs NFC (rc=$h4_rc) :: $(printf '%s' "$h4_out" | tr '\n' ' | ')"
+  fi
+else
+  SKIP=$((SKIP + 1)); echo "SKIP  B1-H4: APFS NFD/NFC normalization check (Darwin-only)"
+fi
+
+# B3: HOME override still protects real passwd home (~/.claude/settings.json)
+REAL_PW_HOME="$(python3 -I -B -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')"
+if [[ -n "$REAL_PW_HOME" && -d "$REAL_PW_HOME" ]]; then
+  b3_out="$(printf '%s' "$(jq -nc --arg p "$REAL_PW_HOME/.claude/settings.json" '{agent_type:"vorenus", tool_input:{file_path:$p}}')" | \
+    env -i PATH="$PATH" HOME="$TMPD/fake-override-home" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$TEST_CONFIG" \
+    "$TEST_BASH" "$WRITE_HOOK" 2>&1)"
+  b3_rc=$?
+  if [ "$b3_rc" -eq 2 ] && printf '%s' "$b3_out" | grep -q 'rule:self-protect'; then
+    PASS=$((PASS + 1)); echo "PASS  B3: HOME override still protects pw_dir/.claude/settings.json"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL  B3: HOME override pw_dir protection (exit=$b3_rc, want=2) :: $(printf '%s' "$b3_out" | tr '\n' ' | ')"
+  fi
+else
+  SKIP=$((SKIP + 1)); echo "SKIP  B3: passwd home directory unavailable for HOME-override probe"
+fi
+
+# B3/B3-M3: expanded control-plane paths denied; direct child of ~/.agents/skills stays writable through nofollow symlink.
+wt "B3: ~/.claude/CLAUDE.md denied" "vorenus" "$TEST_HOME/.claude/CLAUDE.md" 2
+wt "B3: ~/.claude/plugins/x.json denied" "vorenus" "$TEST_HOME/.claude/plugins/x.json" 2
+wt "B3: ~/.claude/commands/x.md denied" "vorenus" "$TEST_HOME/.claude/commands/x.md" 2
+wt "B3: ~/.claude/shell-snapshots/x denied" "vorenus" "$TEST_HOME/.claude/shell-snapshots/x" 2
+wt "B3: ~/.claude.json denied" "vorenus" "$TEST_HOME/.claude.json" 2
+wt "B3: ~/Library/Python/3.13/lib/python/site-packages/pwn.pth denied" "vorenus" "$TEST_HOME/Library/Python/3.13/lib/python/site-packages/pwn.pth" 2
+wt "B3: ~/.local/bin/python3 denied" "vorenus" "$TEST_HOME/.local/bin/python3" 2
+wt "B3: ~/.local/lib/pkg.pth denied" "vorenus" "$TEST_HOME/.local/lib/pkg.pth" 2
+mkdir -p "$TEST_HOME/.agents/skills/direct-skill" "$TEST_HOME/skills/foo" || exit 2
+ln -sfn "$TEST_HOME/.agents/skills" "$TEST_HOME/.claude/skills" || exit 2
+ln -sfn "$TEST_HOME/skills/foo" "$TEST_HOME/.agents/skills/foo" || exit 2
+sk_out="$(printf '%s' "$(jq -nc --arg p "$TEST_HOME/.claude/skills/foo/SKILL.md" '{agent_type:"vorenus", tool_input:{file_path:$p}}')" | "${HOOK_ENV[@]}" "$TEST_BASH" "$WRITE_HOOK" 2>&1)"
+sk_rc=$?
+if [ "$sk_rc" -eq 2 ] && [[ "$sk_out" == *'rule:self-protect'* ]]; then
+  PASS=$((PASS + 1)); echo "PASS  B3: write via ~/.claude/skills/foo/SKILL.md denied (rule:self-protect)"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  B3: ~/.claude/skills/foo/SKILL.md (rc=$sk_rc) :: $(printf '%s' "$sk_out" | head -1)"
+fi
+wt "B3 control: direct write to ~/skills/foo/SKILL.md allowed" "vorenus" "$TEST_HOME/skills/foo/SKILL.md" 0
+wt "B3-M3 control: direct write to ~/.agents/skills/direct-skill/SKILL.md allowed" "vorenus" "$TEST_HOME/.agents/skills/direct-skill/SKILL.md" 0
 
 echo "==> BASH_SOURCE[0] path anchoring & env-poisoning regressions (C13/C19/F09)"
 # C13: generate VALID Python modules (never Bash printf %r!) and compile-check them.

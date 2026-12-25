@@ -23,7 +23,7 @@ defects (unisolated `python3` without `-I`, `set -euo pipefail` fail-open in Pre
 preventing main-session fast-exit in `restrict-mutator-write.sh`).
 
 The number `0026` preserves the identifier assigned during the 2026-12-21 Grill review
-(`F16`) and already cited by `AGENTS.md` and `tests/hooks.test.sh`.
+(`F16`) and already cited by `docs/fleet-handbook.md` and `tests/hooks.test.sh`.
 
 Should the retired `_xixi`, `e2e-runner`, and `approvals` code and host hook
 registrations be patched and kept, or removed cleanly from the repository and host
@@ -112,7 +112,7 @@ repo and host configs"**, implemented in `eeeeb3b`.
 * Partially supersedes: [0013](0013-register-fleet-gates-as-grok-hooks.md) (removes the
   two `_xixi` entries; this host's native `~/.grok/hooks/agent-gates.json` keeps the
   two active `PreToolUse` gates, while Grok's Claude compatibility layer via
-  `~/.claude/settings.json` is also permitted per `AGENTS.md` and validated by
+  `~/.claude/settings.json` is also permitted per `docs/fleet-handbook.md` and validated by
   `tests/grok-hooks-registration.test.sh`)
 * Related: [0002](0002-remove-bash-from-e2e-runner.md),
   [0005](0005-the-gate-governs-this-fleet-not-every-agent.md),
@@ -120,4 +120,4 @@ repo and host configs"**, implemented in `eeeeb3b`.
 * Implementation: `eeeeb3b`, `hooks/restrict-bash-by-agent.sh`,
   `hooks/restrict-mutator-write.sh`, `hooks/lib/py/write_gate.py`,
   `tests/fixtures/settings.json`, `tests/grok-hooks-registration.test.sh`,
-  `tests/hook-e2e.test.sh`, `tests/hooks.test.sh`, `AGENTS.md`
+  `tests/hook-e2e.test.sh`, `tests/hooks.test.sh`, `docs/fleet-handbook.md`

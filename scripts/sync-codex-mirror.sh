@@ -6,9 +6,11 @@
 # `sandbox_mode = "read-only"` emission for review_only/review_cli roles (F27),
 # TOML round-trip verification via tomllib (Python 3.11+), exact physical-line
 # v2 ownership header and legacy v1 baseline note recognition (C07, C08), dir_fd
-# + flock + O_NOFOLLOW/O_NONBLOCK preflight & revalidation, mode preservation
-# (0600/0644), and a unified transactional rollback covering both writes and
-# orphan pruning.
+# + flock + O_NOFOLLOW/O_NONBLOCK preflight & revalidation, mode normalization
+# `(mode & 0o644) | 0o400` (retains owner/group/other read and owner write,
+# drops execute and group/other write, ensures owner read), deferred signal
+# cancellation, retained backups through commit, and a unified transactional
+# rollback covering writes, case-variant renames, and orphan pruning.
 #
 # Usage:
 #   bash scripts/sync-codex-mirror.sh          # regenerate stale mirrors, prune managed orphans
@@ -51,13 +53,19 @@ if [[ -z "$PY_BIN" ]]; then
 fi
 
 exec "$PY_BIN" -I -B - "$FLEET_ROOT" "$MIRROR_DIR" "$CONTRACT" "$CHECK_ONLY" <<'PY'
+import errno
 import fcntl
 import os
 import re
 import secrets
+import signal
 import stat
 import sys
 import tomllib
+
+
+class _SignalAbort(BaseException):
+    pass
 
 MANAGED_HEADER = "# managed-by: sync-codex-mirror.sh v2"
 MANAGED_HEADER_BYTES = MANAGED_HEADER.encode("ascii")
@@ -302,27 +310,66 @@ def _write_all_fd(fd, data):
         written += n
 
 
-def atomic_write_file_fd(dir_fd, fname, data, prefix, mode=0o644):
-    target_mode = 0o600 if mode == 0o600 else 0o644
-    tmp_name = f".{prefix}.{secrets.token_hex(6)}.tmp"
+def _normalize_mode(mode):
+    return (mode & 0o644) | 0o400
+
+
+def _read_entry_meta(dir_fd, fname):
+    """Read regular file data, (st_dev, st_ino), and mode without raising SystemExit."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(fname, flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"entry is not a regular file: {fname}")
+        if st.st_size > MAX_FILE_BYTES:
+            raise RuntimeError(f"entry exceeds {MAX_FILE_BYTES} bytes: {fname}")
+        chunks = []
+        total = 0
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                raise RuntimeError(f"entry blocked on read: {fname}")
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise RuntimeError(f"entry exceeds {MAX_FILE_BYTES} bytes: {fname}")
+            chunks.append(chunk)
+        return b"".join(chunks), (st.st_dev, st.st_ino), stat.S_IMODE(st.st_mode)
+    finally:
+        os.close(fd)
+
+
+def _new_bounded_tmp_name(kind):
+    # Always 25 bytes, independent of role or orphan stem length (R2-B2-F16).
+    return f".{kind}.{secrets.token_hex(8)}.tmp"
+
+
+def _stage_temp_file_fd(dir_fd, data, mode=0o644):
+    """Create, write, fsync, and chmod a bounded-name staging file before touching live files."""
+    target_mode = _normalize_mode(mode)
+    stg_name = _new_bounded_tmp_name("stg")
     fd = -1
     created = False
     try:
         fd = os.open(
-            tmp_name,
+            stg_name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            target_mode,
+            0o600,
             dir_fd=dir_fd,
         )
         created = True
         _write_all_fd(fd, data)
         os.fsync(fd)
         os.fchmod(fd, target_mode)
+        st = os.fstat(fd)
+        stg_ident = (st.st_dev, st.st_ino)
         os.close(fd)
         fd = -1
-        os.replace(tmp_name, fname, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        created = False
-    finally:
+        return stg_name, stg_ident, target_mode
+    except BaseException:
         if fd >= 0:
             try:
                 os.close(fd)
@@ -330,26 +377,44 @@ def atomic_write_file_fd(dir_fd, fname, data, prefix, mode=0o644):
                 pass
         if created:
             try:
-                os.unlink(tmp_name, dir_fd=dir_fd)
+                os.unlink(stg_name, dir_fd=dir_fd)
             except OSError:
                 pass
+        raise
 
 
-def _verify_entry_unchanged(dir_fd, fname, expected_ident):
+def _verify_entry_absent(dir_fd, fname):
     try:
-        st = os.lstat(fname, dir_fd=dir_fd)
+        os.lstat(fname, dir_fd=dir_fd)
     except FileNotFoundError:
-        if expected_ident is None:
-            return
-        raise RuntimeError(f"entry disappeared concurrently: {fname}")
+        return
     except OSError as exc:
-        raise RuntimeError(f"cannot revalidate entry {fname}: {exc}")
-    if expected_ident is None:
-        raise RuntimeError(f"unexpected file appeared concurrently at destination: {fname}")
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise RuntimeError(f"entry type changed concurrently at destination: {fname}")
-    if (st.st_dev, st.st_ino) != expected_ident:
-        raise RuntimeError(f"entry inode changed concurrently at destination: {fname}")
+        raise RuntimeError(f"cannot revalidate absent destination {fname}: {exc}")
+    raise RuntimeError(f"unexpected file appeared concurrently at destination: {fname}")
+
+
+def _verify_meta_matches(label, cur_data, cur_ident, cur_mode, expected, check_managed=False):
+    if cur_ident != expected["ident"]:
+        raise RuntimeError(f"{label} inode changed concurrently")
+    if cur_mode != expected["mode"] or cur_data != expected["data"]:
+        raise RuntimeError(f"{label} content or mode changed concurrently")
+    if check_managed and not is_managed_mirror(cur_data):
+        raise RuntimeError(f"{label} ownership changed concurrently")
+
+
+def _restore_backup_exclusive(dir_fd, backup_name, dst_name):
+    """Restore retained backup without overwriting any concurrent destination or allocating blocks."""
+    try:
+        os.link(backup_name, dst_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.EEXIST:
+            raise
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            _verify_entry_absent(dir_fd, dst_name)
+            os.rename(backup_name, dst_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            return
+        raise
+    os.unlink(backup_name, dir_fd=dir_fd)
 
 
 def main():
@@ -445,7 +510,11 @@ def main():
                 matched_idents.add(hit["ident"])
 
             exact = existing_entries.get(target_fname)
-            if exact is not None and exact["data"] == rendered[name]:
+            if (
+                exact is not None
+                and exact["data"] == rendered[name]
+                and _normalize_mode(exact["mode"]) == exact["mode"]
+            ):
                 continue
             old_entry = exact if exact is not None else (case_hits[0] if len(case_hits) == 1 else None)
             if check_only:
@@ -456,12 +525,17 @@ def main():
             else:
                 to_write.append((name, target_fname, rendered[name], old_entry))
 
-        # Classify orphans (C08): never match installed inodes or case-equivalent contract roles.
+        # Classify orphans (C08/B2-M5): reject ambiguous hard-linked orphans sharing an active inode.
         orphan_entries = []
         skipped_unmanaged = []
         for fname, entry in existing_entries.items():
-            if entry["ident"] in matched_idents or entry["stem_cf"] in contract_cf:
+            if entry["stem_cf"] in contract_cf:
                 continue
+            if entry["ident"] in matched_idents:
+                die(
+                    f"refusing ambiguous hard-linked TOML entry {entry['path']} "
+                    "sharing inode with active contract mirror"
+                )
             if not entry["managed"]:
                 skipped_unmanaged.append(entry)
                 continue
@@ -480,73 +554,201 @@ def main():
             print("sync-codex-mirror: all mirrors current")
             sys.exit(0)
 
-        # 3. Single transactional install covering BOTH writes and orphan pruning.
+        # 3. Single transactional install covering writes (same-name & case-variant) and orphan pruning.
+        # Stage replacement FIRST, move live entry to bounded-name backup, revalidate the displaced
+        # backup itself, journal os.link() publication immediately BEFORE staging unlink, retain ALL
+        # backups until commit, and keep signal deferral active through commit cleanup (B2-H4..H6, R2-B2-F10..F16).
         applied_ops = []
+        commit_cleanup_files = []
+        active_staging = None
         pruned_count = 0
+        cleanup_errors = []
+        prev_handlers = {}
+        pending_signal = [None]
+        committed = False
+
+        def _on_term_signal(signum, _frame):
+            if pending_signal[0] is None:
+                pending_signal[0] = signum
+
+        def _check_signal():
+            if pending_signal[0] is not None:
+                raise _SignalAbort(f"interrupted by signal {pending_signal[0]}")
+
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_term_signal)
+
         try:
             for name, target_fname, new_data, old_entry in to_write:
+                _check_signal()
+                write_mode = _normalize_mode(old_entry["mode"]) if old_entry is not None else 0o644
+                stg_name, stg_ident, stg_mode = _stage_temp_file_fd(dir_fd, new_data, mode=write_mode)
+                active_staging = stg_name
                 if old_entry is not None:
-                    _verify_entry_unchanged(dir_fd, old_entry["name"], old_entry["ident"])
-                    write_mode = 0o600 if old_entry["mode"] == 0o600 else 0o644
+                    bak_name = _new_bounded_tmp_name("bak")
+                    os.rename(old_entry["name"], bak_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    op = {
+                        "kind": "replace",
+                        "name": name,
+                        "target_fname": target_fname,
+                        "backup_name": bak_name,
+                        "old_entry": old_entry,
+                        "backup_expected": None,
+                        "installed": None,
+                    }
+                    applied_ops.append(op)
+                    cap_data, cap_ident, cap_mode = _read_entry_meta(dir_fd, bak_name)
+                    op["backup_expected"] = {"ident": cap_ident, "mode": cap_mode, "data": cap_data}
+                    _verify_meta_matches(
+                        f"entry {old_entry['name']}",
+                        cap_data,
+                        cap_ident,
+                        cap_mode,
+                        old_entry,
+                        check_managed=True,
+                    )
+                    _verify_entry_absent(dir_fd, target_fname)
+                    os.link(stg_name, target_fname, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    op["installed"] = {"ident": stg_ident, "mode": stg_mode, "data": new_data}
+                    commit_cleanup_files.append(bak_name)
                 else:
-                    _verify_entry_unchanged(dir_fd, target_fname, None)
-                    write_mode = 0o644
-                atomic_write_file_fd(dir_fd, target_fname, new_data, name, mode=write_mode)
-                applied_ops.append(("write", name, target_fname, old_entry))
+                    _verify_entry_absent(dir_fd, target_fname)
+                    os.link(stg_name, target_fname, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    op = {
+                        "kind": "create",
+                        "name": name,
+                        "target_fname": target_fname,
+                        "backup_name": None,
+                        "old_entry": None,
+                        "backup_expected": None,
+                        "installed": {"ident": stg_ident, "mode": stg_mode, "data": new_data},
+                    }
+                    applied_ops.append(op)
+                os.unlink(stg_name, dir_fd=dir_fd)
+                active_staging = None
                 print(f"wrote  {name}")
+                _check_signal()
 
             for entry in skipped_unmanaged:
                 print(f"skip   {entry['stem']}  ({entry['path']} not managed by sync-codex-mirror.sh)")
 
             for entry in orphan_entries:
-                _verify_entry_unchanged(dir_fd, entry["name"], entry["ident"])
-                os.unlink(entry["name"], dir_fd=dir_fd)
-                applied_ops.append(("prune", entry["stem"], entry["name"], entry))
-                try:
-                    os.lstat(entry["name"], dir_fd=dir_fd)
-                except FileNotFoundError:
-                    pass
-                else:
-                    raise RuntimeError(f"failed to prune orphan {entry['path']} (still exists)")
+                _check_signal()
+                bak_name = _new_bounded_tmp_name("bak")
+                os.rename(entry["name"], bak_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                op = {
+                    "kind": "prune",
+                    "name": entry["stem"],
+                    "target_fname": entry["name"],
+                    "backup_name": bak_name,
+                    "old_entry": entry,
+                    "backup_expected": None,
+                    "installed": None,
+                }
+                applied_ops.append(op)
+                cap_data, cap_ident, cap_mode = _read_entry_meta(dir_fd, bak_name)
+                op["backup_expected"] = {"ident": cap_ident, "mode": cap_mode, "data": cap_data}
+                _verify_meta_matches(
+                    f"orphan {entry['name']}",
+                    cap_data,
+                    cap_ident,
+                    cap_mode,
+                    entry,
+                    check_managed=True,
+                )
+                _verify_entry_absent(dir_fd, entry["name"])
+                commit_cleanup_files.append(bak_name)
                 print(f"pruned {entry['stem']}")
                 pruned_count += 1
-        except BaseException as exc:
-            rollback_errors = []
-            for op in reversed(applied_ops):
-                kind, name, target_fname, old_entry = op
+                _check_signal()
+
+            _check_signal()
+            committed = True
+
+            # Transaction committed: keep deferred signal handlers active through backup cleanup (R2-B2-F14).
+            for bak in commit_cleanup_files:
                 try:
-                    if kind == "write":
-                        if old_entry is None:
+                    os.unlink(bak, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    cleanup_errors.append(f"{bak}: {exc}")
+        except BaseException as exc:
+            if not committed:
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                    try:
+                        signal.signal(sig, signal.SIG_IGN)
+                    except Exception:
+                        pass
+                rollback_errors = []
+                if active_staging is not None:
+                    try:
+                        os.unlink(active_staging, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as stg_exc:
+                        rollback_errors.append(f"staging {active_staging}: {stg_exc}")
+                for op in reversed(applied_ops):
+                    kind = op["kind"]
+                    target_fname = op["target_fname"]
+                    backup_name = op["backup_name"]
+                    old_entry = op["old_entry"]
+                    installed = op["installed"]
+                    backup_expected = op["backup_expected"]
+                    try:
+                        if installed is not None:
                             try:
-                                os.unlink(target_fname, dir_fd=dir_fd)
+                                cur_data, cur_ident, cur_mode = _read_entry_meta(dir_fd, target_fname)
                             except FileNotFoundError:
-                                pass
-                        else:
-                            restore_mode = 0o600 if old_entry["mode"] == 0o600 else 0o644
-                            atomic_write_file_fd(
-                                dir_fd, old_entry["name"], old_entry["data"], name, mode=restore_mode
+                                raise RuntimeError(f"installed destination disappeared before rollback: {target_fname}")
+                            _verify_meta_matches(
+                                f"installed destination {target_fname}",
+                                cur_data,
+                                cur_ident,
+                                cur_mode,
+                                installed,
                             )
-                            if old_entry["name"] != target_fname:
-                                try:
-                                    old_st = os.lstat(old_entry["name"], dir_fd=dir_fd)
-                                    tgt_st = os.lstat(target_fname, dir_fd=dir_fd)
-                                    if (old_st.st_dev, old_st.st_ino) != (tgt_st.st_dev, tgt_st.st_ino):
-                                        os.unlink(target_fname, dir_fd=dir_fd)
-                                except FileNotFoundError:
-                                    pass
-                    elif kind == "prune":
-                        restore_mode = 0o600 if old_entry["mode"] == 0o600 else 0o644
-                        atomic_write_file_fd(
-                            dir_fd, old_entry["name"], old_entry["data"], name, mode=restore_mode
-                        )
-                except OSError as rb_exc:
-                    rollback_errors.append(f"{kind} {target_fname}: {rb_exc}")
-            if rollback_errors:
-                die(
-                    f"installation failed ({exc}) and rollback was INCOMPLETE: "
-                    + "; ".join(rollback_errors)
-                )
-            die(f"installation failed and was rolled back: {exc}")
+                            os.unlink(target_fname, dir_fd=dir_fd)
+                        if backup_name is not None:
+                            if backup_expected is not None:
+                                bak_data, bak_ident, bak_mode = _read_entry_meta(dir_fd, backup_name)
+                                _verify_meta_matches(
+                                    f"retained backup {backup_name}",
+                                    bak_data,
+                                    bak_ident,
+                                    bak_mode,
+                                    backup_expected,
+                                )
+                            _restore_backup_exclusive(dir_fd, backup_name, old_entry["name"])
+                    except (OSError, RuntimeError) as rb_exc:
+                        rollback_errors.append(f"{kind} {target_fname}: {rb_exc}")
+                if rollback_errors:
+                    die(
+                        f"installation failed ({exc}) and rollback was INCOMPLETE: "
+                        + "; ".join(rollback_errors)
+                    )
+                die(f"installation failed and was rolled back: {exc}")
+            raise
+        finally:
+            for sig, handler in prev_handlers.items():
+                try:
+                    signal.signal(sig, handler)
+                except Exception:
+                    pass
+
+        if cleanup_errors:
+            die(
+                "mirrors installed, but temporary backup cleanup was INCOMPLETE: "
+                + "; ".join(cleanup_errors)
+            )
+        if pending_signal[0] is not None:
+            sig_num = pending_signal[0]
+            sys.stderr.write(
+                f"sync-codex-mirror: mirrors installed and backup cleanup completed, "
+                f"interrupted by signal {sig_num} during post-commit cleanup\n"
+            )
+            sys.exit(128 + sig_num)
 
         print(f"sync-codex-mirror: {len(to_write)} regenerated, {pruned_count} pruned")
     finally:

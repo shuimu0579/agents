@@ -288,14 +288,35 @@ env -i PATH="$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" GIT_CONFIG_NOSYSTEM=1 GIT_C
 env -i PATH="$PATH" HOME="$TEST_HOME" TMPDIR="$TMPD" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -C "$CLEAN_GIT" commit -qm "init" || exit 2
 
 FB_ROUTES="$TMPD/fb-routes.tsv"
-cat > "$FB_ROUTES" <<'EOF'
-anthory|full|agy:m1,agy:m2,agy:m3
-mark|readonly|agy:m1,grok:m2
-octavion|readonly|codex:m1
-posca|full|agy:m1
-atia|readonly|grok:m1
-vorenus|full|agy:m1,codex:m2
-EOF
+# Derive synthetic routes from $LIVE_CONTRACT with targeted multi-attempt overrides (R2-B3-F17).
+python3 -I -B - "$LIVE_CONTRACT" "$FB_ROUTES" <<'PY' || exit 2
+import sys
+contract_path, out_path = sys.argv[1], sys.argv[2]
+overrides = {
+    "anthory": ("full", "agy:m1,agy:m2,agy:m3"),
+    "mark": ("readonly", "agy:m1,grok:m2"),
+    "vorenus": ("full", "agy:m1,codex:m2"),
+}
+rows = []
+with open(contract_path, encoding="utf-8") as fh:
+    for raw in fh:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("|")
+        name, flag = parts[0], parts[4]
+        if flag == "review_only":
+            continue
+        if name in overrides:
+            mode, chain = overrides[name]
+        elif flag == "review_cli":
+            mode, chain = "readonly", "grok:m1"
+        else:
+            mode, chain = "full", "agy:m1"
+        rows.append(f"{name}|{mode}|{chain}\n")
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.writelines(rows)
+PY
 FB_SHIMS="$SHIM_ROOT/fb"
 mkdir -p "$FB_SHIMS" && chmod 700 "$FB_SHIMS" || exit 2
 cat > "$FB_SHIMS/agy" <<'EOF'
@@ -335,10 +356,10 @@ EOF
 chmod 755 "$FB_SHIMS/agy" "$FB_SHIMS/grok" "$FB_SHIMS/codex" || exit 2
 FB_FLEET="$TMPD/fb-fleet"
 make_fleet "$FB_FLEET" "$LIVE_CONTRACT" "$FB_ROUTES"
-printf 'agy %s\ncodex %s\ngrok %s\n' \
-  "$(pin_sha256 "$FB_SHIMS/agy")" \
-  "$(pin_sha256 "$FB_SHIMS/codex")" \
-  "$(pin_sha256 "$FB_SHIMS/grok")" > "$FB_FLEET/tools/cli-sha256" || exit 2
+FB_AGY_H="$(pin_sha256 "$FB_SHIMS/agy")" || exit 2
+FB_CODEX_H="$(pin_sha256 "$FB_SHIMS/codex")" || exit 2
+FB_GROK_H="$(pin_sha256 "$FB_SHIMS/grok")" || exit 2
+printf 'agy %s\ncodex %s\ngrok %s\n' "$FB_AGY_H" "$FB_CODEX_H" "$FB_GROK_H" > "$FB_FLEET/tools/cli-sha256" || exit 2
 
 FB_SEQ="$TMPD/fb-seq.log"
 : > "$FB_SEQ"

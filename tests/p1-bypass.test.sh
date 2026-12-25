@@ -17,7 +17,15 @@ command -v jq >/dev/null 2>&1 || { echo "FATAL: jq required" >&2; exit 2; }
 
 TMPD="$(mktemp -d)" || { echo "FATAL: mktemp -d failed" >&2; exit 2; }
 [[ -n "$TMPD" && -d "$TMPD" ]] || { echo "FATAL: invalid TMPD" >&2; exit 2; }
-trap 'rm -rf -- "$TMPD"' EXIT
+_CLEANED=0
+_cleanup() {
+  if [[ "$_CLEANED" -eq 1 ]]; then return; fi
+  _CLEANED=1
+  rm -rf -- "$TMPD"
+}
+trap _cleanup EXIT
+trap '_cleanup; exit 130' INT
+trap '_cleanup; exit 143' TERM
 
 TEST_CWD="$TMPD/cwd"; mkdir -p "$TEST_CWD" || exit 2
 FAKE_CLAUDE="$TMPD/claude-home"; mkdir -p "$FAKE_CLAUDE/rules" "$FAKE_CLAUDE/hooks" || exit 2
@@ -133,21 +141,75 @@ probe_write '#7 rules/ is protected'           "$FAKE_CLAUDE/rules/agents.md" vo
 probe_write '#7 project .claude/settings.json' "$FLEET/.claude/settings.json" vorenus 2 self-protect
 probe_write '#7 .git/config is protected'      "$FLEET/.git/config"           vorenus 2 self-protect
 
-# --- #13 missing python3 fails closed with rule:lib (insecure jq fallback removed per C02) ---
+# --- #13 PATH poisoning resistance + missing trusted python3 fails closed with rule:lib ---
+EVIL_BIN="$TMPD/evil-bin"
+EVIL_HIT="$TMPD/evil-py.hit"
+mkdir -p "$EVIL_BIN" || exit 2
+cat > "$EVIL_BIN/python3" <<SH
+#!/usr/bin/env bash
+: > "$EVIL_HIT"
+exit 10
+SH
+chmod +x "$EVIL_BIN/python3" || exit 2
+
+b1_bash_rc=0
+b1_bash_out="$(cd "$TEST_CWD" && printf '%s' '{"agent_type":"vorenus","tool_input":{"command":"rm -rf /tmp/p1-probe"}}' | \
+  env -i PATH="$EVIL_BIN:$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$TEST_BASH" "$BASH_HOOK" 2>&1)" || b1_bash_rc=$?
+if [[ "$b1_bash_rc" -eq 2 && "$b1_bash_out" == *'(rule:deny-destructive)'* && ! -e "$EVIL_HIT" ]]; then
+  ok '#13b bash hook ignores poisoned PATH python3 (rule:deny-destructive, decoy untouched)'
+else
+  bad "#13b bash hook poisoned PATH (exit=$b1_bash_rc want=2 decoy=$([ -e "$EVIL_HIT" ] && echo HIT || echo no)) :: $(printf '%s' "$b1_bash_out" | tr '\n' ' | ')"
+fi
+
+payload13=$(jq -nc --arg f "$FLEET/hooks/lib/../restrict-bash-by-agent.sh" '{agent_type:"vorenus", tool_input:{file_path:$f}}')
+b1_write_rc=0
+b1_write_out="$(cd "$TEST_CWD" && printf '%s' "$payload13" | \
+  env -i PATH="$EVIL_BIN:$PATH" HOME="$TMPD" TMPDIR="$TMPD" CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$TEST_BASH" "$WRITE_HOOK" 2>&1)" || b1_write_rc=$?
+if [[ "$b1_write_rc" -eq 2 && "$b1_write_out" == *'(rule:self-protect)'* && ! -e "$EVIL_HIT" ]]; then
+  ok '#13c write hook ignores poisoned PATH python3 (rule:self-protect, decoy untouched)'
+else
+  bad "#13c write hook poisoned PATH (exit=$b1_write_rc want=2 decoy=$([ -e "$EVIL_HIT" ] && echo HIT || echo no)) :: $(printf '%s' "$b1_write_out" | tr '\n' ' | ')"
+fi
+
 NOPY="$TMPD/nopy"
 make_stub_dir "$NOPY" bash sh sed grep awk tr cat env head cut uname dirname basename jq mktemp rm date
 [[ -e "$NOPY/python3" ]] && { echo "FATAL: python3 leaked into NOPY stub" >&2; exit 2; }
 [[ -x "$NOPY/jq" ]] || { echo "FATAL: jq missing from NOPY stub" >&2; exit 2; }
 
-payload13=$(jq -nc --arg f "$FLEET/hooks/lib/../restrict-bash-by-agent.sh" '{agent_type:"vorenus", tool_input:{file_path:$f}}')
-out13=""
+PATCHED_FLEET="$TMPD/patched-nopy-fleet"
+cp -R "$FLEET" "$PATCHED_FLEET" || exit 2
+sed 's|/usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3|/nonexistent/python3|g' \
+  "$FLEET/hooks/restrict-mutator-write.sh" > "$PATCHED_FLEET/hooks/restrict-mutator-write.sh" || exit 2
+grep -q '/nonexistent/python3' "$PATCHED_FLEET/hooks/restrict-mutator-write.sh" || { echo "FATAL: sed failed to patch python3 list" >&2; exit 2; }
+chmod +x "$PATCHED_FLEET/hooks/restrict-mutator-write.sh" || exit 2
+
+so13="$TMPD/out13.stdout"
+se13="$TMPD/out13.stderr"
 rc13=0
-out13="$(cd "$TEST_CWD" && printf '%s' "$payload13" | env -i PATH="$NOPY" HOME="$TMPD" TMPDIR="$TMPD" \
-  CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$TEST_BASH" "$WRITE_HOOK" 2>&1)" || rc13=$?
-if [[ "$rc13" -eq 2 && "$out13" == *'(rule:lib)'* ]]; then
-  ok '#13 attributed write without python3 fails closed (rule:lib)'
+(cd "$TEST_CWD" && printf '%s' "$payload13" | env -i PATH="$NOPY" HOME="$TMPD" TMPDIR="$TMPD" \
+  CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$TEST_BASH" "$PATCHED_FLEET/hooks/restrict-mutator-write.sh" >"$so13" 2>"$se13") || rc13=$?
+if [[ "$rc13" -eq 2 ]] \
+   && grep -Fq '(rule:lib)' "$se13" \
+   && jq -se 'length == 1 and .[0].hookSpecificOutput.hookEventName == "PreToolUse" and .[0].hookSpecificOutput.permissionDecision == "deny" and (.[0].hookSpecificOutput.permissionDecisionReason | contains("(rule:lib)"))' "$so13" >/dev/null 2>&1; then
+  ok '#13 attributed write without trusted python3 fails closed (rule:lib + split JSON)'
 else
-  bad "#13 attributed write without python3 (exit=$rc13 want=2 rule:lib) :: $(printf '%s' "$out13" | tr '\n' ' | ')"
+  bad "#13 attributed write without trusted python3 (exit=$rc13 want=2 rule:lib) :: out=[$(cat "$so13")] err=[$(cat "$se13")]"
+fi
+
+rm -f "$PATCHED_FLEET/hooks/lib/py/write_gate.py" || exit 2
+[[ ! -e "$PATCHED_FLEET/hooks/lib/py/write_gate.py" ]] || { echo "FATAL: write_gate.py still present" >&2; exit 2; }
+out13d=""
+rc13d=0
+# Test deleting write_gate.py against an unpatched wrapper copy.
+cp "$FLEET/hooks/restrict-mutator-write.sh" "$PATCHED_FLEET/hooks/restrict-mutator-write.sh" || exit 2
+cmp -s "$FLEET/hooks/restrict-mutator-write.sh" "$PATCHED_FLEET/hooks/restrict-mutator-write.sh" || { echo "FATAL: wrapper restore mismatch" >&2; exit 2; }
+chmod +x "$PATCHED_FLEET/hooks/restrict-mutator-write.sh" || exit 2
+out13d="$(cd "$TEST_CWD" && printf '%s' "$payload13" | env -i PATH="$PATH" HOME="$TMPD" TMPDIR="$TMPD" \
+  CLAUDE_CONFIG_DIR="$FAKE_CLAUDE" "$TEST_BASH" "$PATCHED_FLEET/hooks/restrict-mutator-write.sh" 2>&1)" || rc13d=$?
+if [[ "$rc13d" -eq 2 && "$out13d" == *'(rule:lib)'* ]]; then
+  ok '#13d write hook without write_gate.py fails closed (rule:lib)'
+else
+  bad "#13d write hook without write_gate.py (exit=$rc13d want=2 rule:lib) :: $(printf '%s' "$out13d" | tr '\n' ' | ')"
 fi
 
 echo

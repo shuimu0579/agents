@@ -15,7 +15,16 @@ command -v jq >/dev/null 2>&1 || { echo "FATAL: jq required" >&2; exit 2; }
 
 TMPD="$(mktemp -d)" || { echo "FATAL: mktemp -d failed" >&2; exit 2; }
 [[ -n "$TMPD" && -d "$TMPD" ]] || { echo "FATAL: invalid TMPD" >&2; exit 2; }
-trap 'chmod -R u+rwx "$TMPD" 2>/dev/null; rm -rf -- "$TMPD"' EXIT
+_CLEANED=0
+_cleanup() {
+  if [[ "$_CLEANED" -eq 1 ]]; then return; fi
+  _CLEANED=1
+  chmod -R u+rwx "$TMPD" 2>/dev/null || true
+  rm -rf -- "$TMPD"
+}
+trap _cleanup EXIT
+trap '_cleanup; exit 130' INT
+trap '_cleanup; exit 143' TERM
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "PASS  $1"; }
@@ -239,7 +248,7 @@ def _split_commands(line):
 
 
 def _is_python_exec_token(tok):
-    return tok in ("python3", "$PY_BIN", "${PY_BIN}") or (
+    return tok in ("python3", "$PY_BIN", "${PY_BIN}", "$cand", "${cand}") or (
         tok.startswith("/") and tok.endswith("/python3")
     )
 
@@ -256,14 +265,36 @@ def find_unisolated(text):
         if not stripped.startswith("#"):
             for tokens in _split_commands(raw):
                 idx = 0
-                while idx < len(tokens) and (
-                    tokens[idx] in SKIP_PREFIXES
-                    or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx])
-                ):
-                    if tokens[idx] == "command" and idx + 1 < len(tokens) and tokens[idx + 1] == "-v":
-                        idx = len(tokens)
-                        break
-                    idx += 1
+                while idx < len(tokens):
+                    tok = tokens[idx]
+                    if tok == "env":
+                        idx += 1
+                        while idx < len(tokens):
+                            et = tokens[idx]
+                            if et == "--":
+                                idx += 1
+                                break
+                            if et in ("-i", "-0", "--ignore-environment", "--null"):
+                                idx += 1
+                                continue
+                            if et in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"):
+                                idx += 2
+                                continue
+                            if et.startswith(("--unset=", "--chdir=", "--split-string=", "-u", "-C", "-S", "-P")):
+                                idx += 1
+                                continue
+                            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", et):
+                                idx += 1
+                                continue
+                            break
+                        continue
+                    if tok in SKIP_PREFIXES or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+                        if tok == "command" and idx + 1 < len(tokens) and tokens[idx + 1] == "-v":
+                            idx = len(tokens)
+                            break
+                        idx += 1
+                        continue
+                    break
                 if idx >= len(tokens):
                     continue
                 head = tokens[idx]
@@ -291,6 +322,10 @@ for bad_sample in (
     'echo python3 && python3 evil.py',
     'exec "$PY_BIN" evil.py',
     'if true; then "$PY_BIN" evil.py; fi',
+    'if [[ -x "$cand" ]] && "$cand" -B -c "import tomllib"; then',
+    'env -i "$cand" -B -c "import tomllib"',
+    'env -u PYTHONPATH python3 evil.py',
+    'env -i --unset=PYTHONPATH FOO=1 /usr/bin/python3 evil.py',
 ):
     if not find_unisolated(bad_sample):
         print(f"SELFTEST_FAIL: missed unisolated call: {bad_sample}")
@@ -303,6 +338,7 @@ for good_sample in (
     'echo "foo: python3 is required" >&2',
     'exec "$PY_BIN" -I -B "$DISPATCH_PY"',
     'if [[ -x "$cand" ]] && "$cand" -I -B -c "import tomllib"; then',
+    'env -i "$cand" -I -B -c "import tomllib"',
 ):
     if find_unisolated(good_sample):
         print(f"SELFTEST_FAIL: falsely rejected valid line: {good_sample}")

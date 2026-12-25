@@ -11,8 +11,8 @@ registration to be present.
 | Requirement | Used by | If missing |
 |---|---|---|
 | Bash (macOS ships 3.2 — the hooks target it) | everything | nothing runs |
-| `jq` | optional deny-JSON formatting & test-suite dependency | runtime gates use `python3 -I` natively; `tests/` requires `jq` |
-| `python3` | single-process Bash/Write gates (`hooks/lib/py/*.py`), `policy.py`, and `tools/agent-cli.sh` (`cli_dispatch.py`); `sync-codex-mirror.sh` and `tests/scripts.test.sh` require Python 3.11+ (`tomllib`) in `/usr/local/bin/python3`, `/opt/homebrew/bin/python3`, or `/usr/bin/python3` | gates and CLI dispatcher fail closed (no permissive `jq` fallback) |
+| `jq` | test-suite dependency only | runtime gates use pure Bash and `python3 -I -B -S` natively (no `jq` needed at runtime); `tests/` requires `jq` |
+| `python3` | single-process Bash/Write gates (`hooks/lib/py/*.py`, invoked with `-I -B -S`; wrappers prefer root-locked `/usr/bin/python3` and verify root ownership with no group/world write bits across symlink hops, target, and every ancestor directory up to `/`), `policy.py`, and `tools/agent-cli.sh` (`cli_dispatch.py`); `sync-codex-mirror.sh` and `tests/scripts.test.sh` require Python 3.11+ (`tomllib`) in `/usr/local/bin/python3`, `/opt/homebrew/bin/python3`, or `/usr/bin/python3` | gates and CLI dispatcher fail closed (no permissive `jq` fallback) |
 | Writable `$HOME/.cache` | offline CLI shim tests (`hooks.test.sh`, `cli_dispatch_test.py`, `agent-cli.test.sh`, `scripts.test.sh`) | positive shims cannot live under `/tmp` because `cli_dispatch.py` forbids `/tmp` |
 | Hook registration in `~/.claude/settings.json` | Claude, both PreToolUse gates | **agents are unconstrained; standalone checkouts validate only the repo fixture (skipping host settings), running inside `~/.claude/agents` checks `~/.claude/settings.json` when present (or `SKIP` if absent), and `FLEET_TEST_INSTALLED=1` strictly fails when host settings are missing, overridden, or unregistered** |
 | Hook registration in `~/.claude/settings.json` (Grok reads it through its Claude compatibility layer; a native `~/.grok/hooks/agent-gates.json` is optional) | Grok 2.0.15+; verify with `grok inspect --json` | same: unregistered hooks constrain nothing |
@@ -100,7 +100,7 @@ agents/
 ├── tools/                     # agent-cli.sh (thin wrapper), pin-clis.sh, cli-sha256
 ├── hooks/                     # Thin Bash gate shims (bash gate, write self-protect)
 │   └── lib/py/                # Isolated python3 -I gates, policy.py, cli_dispatch.py
-├── scripts/                   # Codex mirror sync (denied to executors — ADR 0006)
+├── scripts/                   # Codex mirror sync + opt-in live-cli-smoke.sh (denied to executors — ADR 0006)
 └── tests/                     # Guardrails + hook tests
     ├── fixtures/              # settings.json
     └── run_all.sh             # Unified test suite runner
@@ -163,31 +163,43 @@ contributed.
 
 ### Long chained routes
 
-A chained route (`posca`, `anthory`, `vorenus`) can legitimately run 6–10 minutes. Call it
-first, not after host-side reading; spending the opening minutes on local checks
-leaves too little budget for the chain. Launch it using the host tool's background
-execution option (or a foreground timeout of at least 10 minutes) and poll until the
-process exits — do not append shell `&` inside the command, because the Bash gate
-rejects shell metacharacters. All progress output goes to **stderr**: after
-resolving and verifying the CLI binary, the wrapper writes
+A chained route (`posca`, `anthory`, `vorenus`) uses a **per-attempt** default timeout of
+600 seconds (10 min): `posca`/`vorenus` (2 attempts) can take ~20 min and `anthory`
+(3 attempts) can take ~30 min before snapshot/cleanup overhead. Call it first, not after
+host-side reading; spending the opening minutes on local checks leaves too little budget
+for the chain. Launch it using the host tool's background execution option (or a foreground
+timeout covering the full chain budget — at least 20 min for 2-attempt chains and 30 min
+for 3-attempt chains) and poll until the process exits — do not append shell `&` inside the
+command, because the Bash gate rejects shell metacharacters. All progress output goes to
+**stderr**: after resolving and verifying the CLI binary, the wrapper writes
 `agent-cli: attempt N/M model=... started` and then a per-attempt `still running`
 heartbeat every 30s while that attempt remains active (short attempts may complete
 without emitting a heartbeat). **stdout** stays buffered per attempt so it carries
 only the final answer; empty stdout while an attempt is running is expected, not a
-stall. Judge completion strictly by the wrapper's exit status, not by heartbeat
-activity. Do not fall back to the host model while the wrapper is still running,
-and keep ADR 0016's host-fallback conditions unchanged: fall back to the host model
-only when the task explicitly does not need the external model or the CLI is
+stall. Secret redaction applies to the buffered stdout fallback summary (`_tail_summary_fd`);
+backend **stderr** is inherited directly so live progress/heartbeats stay visible and is
+**not** passed through the redactor. Judge completion strictly by the wrapper's exit
+status, not by heartbeat activity. Do not fall back to the host model while the wrapper is
+still running, and keep ADR 0016's host-fallback conditions unchanged: fall back to the host
+model only when the task explicitly does not need the external model or the CLI is
 missing/unauthenticated (and state the fallback), not merely because a heartbeat
 stopped or an attempt exited non-zero.
 
 The global `agy` priority in `~/AGENTS.md` governs ad-hoc selection and
 `cc-suite:agy` delegations. Roles with an ADR-pinned route in
-`config/cli-routes.tsv` (`posca`, `anthory`, `vorenus`; ADR 0018 / 0025) use that fixed
-route and fallback chain as an explicit exception.
+`config/cli-routes.tsv` (`mark` single attempt; `posca`, `anthory`, and `vorenus`
+multi-attempt chains; see ADR 0008 / 0016 / 0018 / 0025) use that fixed route as an
+explicit exception. `config/cli-routes.tsv` is authoritative for live model IDs
+(historical ADRs record earlier models).
 
 ### Bash policy
 
+- Hook wrappers (`hooks/restrict-bash-by-agent.sh`, `hooks/restrict-mutator-write.sh`)
+  use `#!/bin/bash -p` and **must** be invoked directly (as registered in
+  `~/.claude/settings.json` / `~/.grok/hooks/agent-gates.json`) or via `/bin/bash -p`;
+  plain `bash <script>` ignores `-p` and is unsupported. Wrappers select only a
+  root-owned, non-group/world-writable `python3` whose symlink chain and ancestor
+  directories up to `/` pass the same check (preferring `/usr/bin/python3`).
 - Review-only roles have no Bash; the gate denies them with `rule:review-only`.
 - `review_cli` roles (`mark`, `octavion`, `atia`) reach Bash only through
   `bash ~/.claude/agents/tools/agent-cli.sh <role> "<prompt>"` (`bash` only,
@@ -206,7 +218,7 @@ route and fallback chain as an explicit exception.
   A CLI upgrade fails closed until the pin is refreshed with
   `bash tools/pin-clis.sh` (verify with `bash tools/pin-clis.sh --check`).
 - Executor roles (`posca`, `vorenus`) run only the allowlist: read commands,
-  git read-only, test runners, `python3 -m unittest|json.tool`, this fleet's
+  git read-only, test runners, `python3 -m unittest`, `python3 -I -m json.tool`, this fleet's
   `tests/*.sh` scripts, and their own bound
   `bash ~/.claude/agents/tools/agent-cli.sh <role> "<prompt>"` route.
   Everything else is denied with `rule:allowlist`.
@@ -309,11 +321,22 @@ bash scripts/live-cli-smoke.sh --help
 ## Adding a New Agent
 
 1. Create `<name>.md` with valid frontmatter (`name`, `description`, `tools`, `model`).
-2. Add the matching row to `config/agent-contract.tsv` (and `config/cli-routes.tsv` if externally routed) — including the flag
-   (`review_only`, `review_cli`, `executor`, or `orchestrator`; `mutator` is legacy-only). Guardrails and the Bash gate
-   share this file.
-3. Add a row to the agent directory in `~/.claude/rules/agents.md`.
-4. Run `bash tests/guardrails.sh --strict` and `bash tests/run_all.sh` — all must pass.
+   For routed roles (`review_cli`, `executor`, `orchestrator`), include a fenced canonical
+   invocation (`bash ~/.claude/agents/tools/agent-cli.sh <name> "..."`), declare the
+   matching `` `access_mode: readonly` `` or `` `access_mode: full` ``, and avoid
+   hardcoded external model IDs.
+2. Add the matching row to `config/agent-contract.tsv` (and `config/cli-routes.tsv`,
+   required for `review_cli`, `executor`, and `orchestrator`; `policy.py` fails closed
+   otherwise) — including the flag (`review_only`, `review_cli`, `executor`, or
+   `orchestrator`; `mutator` is legacy-only). Guardrails and the Bash gate share this file.
+3. Update `docs/agent-output-contract.md` (`## Active fleet`, `## Verdict mapping`, and
+   `## Mutator mutex` tool declaration) and register the matching entries in
+   `CANONICAL_VERDICTS` inside `tests/guardrails.sh` (synthetic routes in
+   `tests/agent-cli.test.sh` are derived from `config/agent-contract.tsv`; update any
+   fixture-specific role assertions if the new role needs custom test coverage).
+4. Regenerate and verify Codex mirrors with `bash scripts/sync-codex-mirror.sh` and
+   `bash scripts/sync-codex-mirror.sh --check`.
+5. Run `bash tests/guardrails.sh --strict` and `bash tests/run_all.sh` — all must pass.
 
 ## Architecture Decision Records
 

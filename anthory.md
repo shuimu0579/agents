@@ -95,7 +95,7 @@ bash ~/.claude/agents/tools/agent-cli.sh anthory "请按本角色职责分析并
 - 包装脚本已固定 CLI、模型与非交互参数；**不要**直接调用 agy/codex/grok 或改用 `sh`，也不要跨角色调用其他路由，Bash gate 会以 `rule:allowlist` 拒绝。
 - 外部 CLI 为单轮非交互调用，需要它看的上下文请整理为单行纯文本参数（不含 shell 元字符 ``; & | < > ` $ ( ) { }``、换行或前导 `-` / `/`）传入。
 - CLI 优先：不要在调用前替外部模型读文件或写初步计划；把任务原文与必要的已知上下文直接交给它（整条 Bash 命令与 dispatcher prompt 均限 16384 UTF-8 字节，故 prompt 须留出包装命令前缀空间）。外部 CLI 继承当前 cwd，能按其固定工具集自行读文件/执行；若任务含 shell 元字符，用安全的等价措辞转述，不改任务意图。外部模型没看到的文件，不得说成它审过。
-- 跨厂商回退仅对可重试非零退出码触发（`2`/`126`/`127` 与 spawn 错误直接终止）；写模式尝试一旦改动工作区、处于非 Git 目录或无法核验快照，立即中止回退并保留首次输出。
+- 多模型回退仅对可重试非零退出码触发（`2`/`126`/`127`、spawn 错误、监督失败与信号退出 `>= 128` 直接终止）；写模式尝试一旦改动工作区、处于非 Git 目录或无法核验快照，立即中止回退并输出该失败尝试的 buffered stdout（若在下一轮开始前检测到延迟工作区改动，此前尝试的 stdout buffer 已关闭并仅在 stderr 留存脱敏 tail 摘要）。
 - 外部模型的输出是计划主体；你只补最小必要的格式（Domain status / Handoff / Verdict），并标明哪些内容来自外部模型、哪些是你补的。
 - CLI 缺失或未登录时，不要假称已调用；直接用当前 Claude Code 会话完成本职并说明原因。
 - `model` 字段保持 `inherit`：外部模型 ID 只属于分派路由，不属于 agent 定义。
@@ -114,6 +114,7 @@ bash ~/.claude/agents/tools/agent-cli.sh anthory "请按本角色职责分析并
 # 附录：安装说明（给使用者，不是任务指令）
 
 1. 将完整仓库（包含 6 个角色 `.md`、`config/`、`hooks/`、`hooks/lib/py/`、`tools/`、`scripts/` 与 `tests/`）安装到物理目录 `~/.claude/agents/`（避免 symlink 祖先，否则 F05 会拒绝包装路径）。
-2. 确保依赖 `python3` 可用（`jq` 供测试套件与可选 deny JSON 格式化），执行 `bash tools/pin-clis.sh` 生成 `tools/cli-sha256`（仅在主会话运行），并在 `~/.claude/settings.json` 注册 `restrict-bash-by-agent.sh` 与 `restrict-mutator-write.sh` 两个 `PreToolUse` hook（参见 `tests/fixtures/settings.json`）。若仅复制到项目内 `.claude/agents/`，仍需全局安装上述 hook、配置与包装器。
-3. 运行 `bash tests/guardrails.sh --strict`、`bash tests/run_all.sh` 与 `bash scripts/sync-codex-mirror.sh --check` 确认全部通过；若该 `agents` 目录是当前会话开始后才新建的，需重启 Claude Code 才会加载。
-4. 在对话中点名，例如「用 anthory 协调这次任务」；或 `@agent-anthory`；或 `claude --agent anthory` 让本会话以总协调身份运行。推荐由主会话按计划、按依赖顺序调用其余角色。
+2. 确保依赖 `python3` 可用（runtime gate 使用纯 Bash 与 `python3 -I -B -S`，`jq` 仅为测试套件依赖），执行 `bash tools/pin-clis.sh` 生成 `tools/cli-sha256`（仅在主会话运行），并在 `~/.claude/settings.json` 注册 `restrict-bash-by-agent.sh` 与 `restrict-mutator-write.sh` 两个 `PreToolUse` hook（参见 `tests/fixtures/settings.json`）。若仅复制到项目内 `.claude/agents/`，仍需全局安装上述 hook、配置与包装器。
+3. 首次安装先执行 `bash scripts/sync-codex-mirror.sh` 生成 Codex 镜像，再用 `bash scripts/sync-codex-mirror.sh --check` 核验。
+4. 运行 `bash tests/guardrails.sh --strict`、`bash tests/run_all.sh` 与 `bash scripts/sync-codex-mirror.sh --check` 确认全部通过；若该 `agents` 目录是当前会话开始后才新建的，需重启 Claude Code 才会加载。
+5. 在对话中点名，例如「用 anthory 协调这次任务」；或 `@agent-anthory`；或 `claude --agent anthory` 让本会话以总协调身份运行。推荐由主会话按计划、按依赖顺序调用其余角色。

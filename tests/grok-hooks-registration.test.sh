@@ -24,7 +24,15 @@ fi
 
 TMPD="$(mktemp -d)" || { echo "FATAL: mktemp -d failed" >&2; exit 2; }
 [[ -n "$TMPD" && -d "$TMPD" ]] || { echo "FATAL: invalid TMPD" >&2; exit 2; }
-trap 'rm -rf -- "$TMPD"' EXIT
+_CLEANED=0
+_cleanup() {
+  if [[ "$_CLEANED" -eq 1 ]]; then return; fi
+  _CLEANED=1
+  rm -rf -- "$TMPD"
+}
+trap _cleanup EXIT
+trap '_cleanup; exit 130' INT
+trap '_cleanup; exit 143' TERM
 VALIDATOR_PY="$TMPD/validate_grok.py"
 
 cat > "$VALIDATOR_PY" <<'PY'

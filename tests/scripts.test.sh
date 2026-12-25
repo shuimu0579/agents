@@ -289,6 +289,392 @@ else
   bad "F27: synthetic flag check failed (ro_rc=$ro_rc ex_rc=$ex_rc)"
 fi
 
+# F19: case-variant managed mirror rename leaves only exact target casing, and preserves 0640 mode.
+CASE_MIR="$TMPD/case-mir"
+mkdir -p "$CASE_MIR" || exit 2
+make_yaml_fleet "$YF" $'mark|Read, Grep, Glob, Bash|inherit|GO|review_cli\n' "mark.md" $'---\nname: mark\ndescription: m\n---\n# Body\n'
+printf '# managed-by: sync-codex-mirror.sh v2\nname = "mark"\ndescription = "old"\nsandbox_mode = "read-only"\ndeveloper_instructions = "old"\n' > "$CASE_MIR/MARK.toml"
+chmod 640 "$CASE_MIR/MARK.toml"
+cv_rc=0
+cv_chk_rc=0
+env -i PATH="$PATH" HOME="$MIR_HOME" TMPDIR="$TMPD" CODEX_AGENTS_DIR="$CASE_MIR" "$TEST_BASH" "$YF/scripts/sync-codex-mirror.sh" >/dev/null 2>&1 || cv_rc=$?
+env -i PATH="$PATH" HOME="$MIR_HOME" TMPDIR="$TMPD" CODEX_AGENTS_DIR="$CASE_MIR" "$TEST_BASH" "$YF/scripts/sync-codex-mirror.sh" --check >/dev/null 2>&1 || cv_chk_rc=$?
+if [[ "$cv_rc" -eq 0 && "$cv_chk_rc" -eq 0 ]] && "$TOML_PY" -I -B - "$CASE_MIR" <<'PY'
+import os, stat, sys
+entries = sorted(os.listdir(sys.argv[1]))
+assert entries == ["mark.toml"], f"unexpected entries: {entries!r}"
+mode = stat.S_IMODE(os.lstat(os.path.join(sys.argv[1], "mark.toml")).st_mode)
+assert mode == 0o640, f"expected 0640, got {oct(mode)}"
+PY
+then
+  ok "F19: case-variant managed mirror renames to exact case and preserves 0640 mode"
+else
+  bad "F19: case-variant/0640 mirror test failed (cv_rc=$cv_rc cv_chk_rc=$cv_chk_rc)"
+fi
+
+# B3-M6 / B2-H4..H6/M5/L1 / R2-B2-F10..F16 / R2-B3-F08,F09: transactional fault-injection tests
+if "$TOML_PY" -I -B - "$YF/scripts/sync-codex-mirror.sh" "$TMPD" <<'PY'
+import errno, io, os, re, shutil, signal, stat, sys
+from unittest import mock
+
+sync_sh, tmpd = sys.argv[1], sys.argv[2]
+with open(sync_sh, encoding="utf-8") as fh:
+    script = fh.read()
+m = re.search(r"<<'PY'\n(.*)\nPY\s*$", script, re.S)
+assert m, "could not extract embedded Python from sync-codex-mirror.sh"
+py_src = m.group(1)
+
+def run_sync(fleet_dir, mirror_dir, contract_path, check_flag="0"):
+    ns = {"__name__": "__main__"}
+    err_buf = io.StringIO()
+    out_buf = io.StringIO()
+    with mock.patch.object(sys, "argv", ["sync", fleet_dir, mirror_dir, contract_path, check_flag]), \
+         mock.patch.object(sys, "stderr", err_buf), \
+         mock.patch.object(sys, "stdout", out_buf):
+        try:
+            exec(compile(py_src, sync_sh, "exec"), ns)
+            return 0, out_buf.getvalue(), err_buf.getvalue()
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+            return code, out_buf.getvalue(), err_buf.getvalue()
+
+def make_fleet(name, roles):
+    fd = os.path.join(tmpd, name)
+    os.makedirs(fd, exist_ok=True)
+    src_py = os.path.join(os.path.dirname(os.path.dirname(sync_sh)), "hooks", "lib", "py")
+    shutil.copytree(src_py, os.path.join(fd, "hooks", "lib", "py"), dirs_exist_ok=True)
+    contract = os.path.join(fd, "agent-contract.tsv")
+    lines = []
+    for role, flag in roles:
+        with open(os.path.join(fd, f"{role}.md"), "w", encoding="utf-8") as fh:
+            fh.write(f"---\nname: {role}\ndescription: d\n---\n# {role}\n")
+        lines.append(f"{role}|Read, Grep, Glob, Bash|inherit|GO|{flag}\n")
+    with open(contract, "w", encoding="utf-8") as fh:
+        fh.writelines(lines)
+    return fd, contract
+
+def is_case_insensitive_dir(path):
+    a = os.path.join(path, ".case-probe-a")
+    b = os.path.join(path, ".CASE-PROBE-A")
+    with open(a, "wb") as fh:
+        fh.write(b"1")
+    ci = os.path.exists(b)
+    os.unlink(a)
+    return ci
+
+old_mark = '# managed-by: sync-codex-mirror.sh v2\nname = "mark"\ndescription = "old"\nsandbox_mode = "read-only"\ndeveloper_instructions = "OLD"\n'.encode()
+orig_open = os.open
+orig_link = os.link
+orig_unlink = os.unlink
+orig_rename = os.rename
+orig_signal = signal.signal
+
+# 1. R2-B2-F11 & R2-B3-F08: persistent ENOSPC on BOTH case-variant AND same-name replacement (zero O_CREAT in rollback).
+for label, fname in (("case-variant", "MARK.toml"), ("same-name", "mark.toml")):
+    fd1, c1 = make_fleet(f"tx-enospc-{label}", [("mark", "review_cli"), ("posca", "executor")])
+    mir1 = os.path.join(tmpd, f"mir-enospc-{label}")
+    os.makedirs(mir1)
+    orig_path = os.path.join(mir1, fname)
+    with open(orig_path, "wb") as fh:
+        fh.write(old_mark)
+    os.chmod(orig_path, 0o640)
+    orig_st = os.lstat(orig_path)
+    orig_id = (orig_st.st_dev, orig_st.st_ino)
+    events = []
+    fault_active = [False]
+    def tracked_link(src, dst, src_dir_fd=None, dst_dir_fd=None):
+        res = orig_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if dst == "mark.toml" and src.startswith(".stg."):
+            events.append("publish-mark")
+        return res
+    def persistent_enospc_open(path, flags, mode=0o777, dir_fd=None):
+        if isinstance(path, str) and path.startswith(".stg.") and (flags & os.O_CREAT):
+            if "publish-mark" in events:
+                fault_active[0] = True
+                events.append("enospc")
+                raise OSError(errno.ENOSPC, "No space left on device")
+        if fault_active[0] and (flags & os.O_CREAT):
+            raise AssertionError(f"rollback attempted fresh allocation: {path!r}")
+        return orig_open(path, flags, mode, dir_fd=dir_fd) if dir_fd is not None else orig_open(path, flags, mode)
+    with mock.patch.object(os, "link", side_effect=tracked_link), \
+         mock.patch.object(os, "open", side_effect=persistent_enospc_open):
+        rc1, _o1, err1 = run_sync(fd1, mir1, c1)
+    assert events == ["publish-mark", "enospc"], f"{label}: wrong event order {events!r}"
+    assert rc1 == 2 and "No space left on device" in err1 and "rolled back" in err1, f"{label}: rc={rc1} err={err1!r}"
+    assert sorted(os.listdir(mir1)) == [fname], f"{label}: {os.listdir(mir1)!r}"
+    cur_st = os.lstat(orig_path)
+    assert (cur_st.st_dev, cur_st.st_ino) == orig_id, f"{label}: original inode lost!"
+    assert open(orig_path, "rb").read() == old_mark
+    assert stat.S_IMODE(cur_st.st_mode) == 0o640
+
+# 2. R2-B2-F12: concurrent edit to same-name mark.toml & orphan right before backup rename preserved intact.
+fd2, c2 = make_fleet("tx-inplace", [("mark", "review_cli")])
+mir2 = os.path.join(tmpd, "mir-inplace")
+os.makedirs(mir2)
+m2_path = os.path.join(mir2, "mark.toml")
+with open(m2_path, "wb") as fh:
+    fh.write(old_mark)
+os.chmod(m2_path, 0o640)
+orphan2_path = os.path.join(mir2, "old-orphan.toml")
+with open(orphan2_path, "wb") as fh:
+    fh.write(old_mark)
+mutated = b"UNMANAGED USER EDIT\n"
+did_mutate = [False]
+def mutate_before_rename(src, dst, src_dir_fd=None, dst_dir_fd=None):
+    if not did_mutate[0] and src == "mark.toml" and dst.startswith(".bak."):
+        did_mutate[0] = True
+        with open(m2_path, "wb") as fh:
+            fh.write(mutated)
+    return orig_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+with mock.patch.object(os, "rename", side_effect=mutate_before_rename):
+    rc2, _o2, err2 = run_sync(fd2, mir2, c2)
+assert rc2 == 2 and did_mutate[0] and "changed concurrently" in err2, f"rc={rc2} err={err2!r}"
+assert sorted(os.listdir(mir2)) == ["mark.toml", "old-orphan.toml"]
+assert open(m2_path, "rb").read() == mutated, "concurrent mark.toml edit lost!"
+assert open(orphan2_path, "rb").read() == old_mark
+
+fd2b, c2b = make_fleet("tx-orphan-race", [("mark", "review_cli")])
+mir2b = os.path.join(tmpd, "mir-orphan-race")
+os.makedirs(mir2b)
+o2b_path = os.path.join(mir2b, "stale.toml")
+with open(o2b_path, "wb") as fh:
+    fh.write(old_mark)
+mut_orphan = b"CONCURRENT ORPHAN EDIT\n"
+did_mut_o = [False]
+def mutate_orphan_before_rename(src, dst, src_dir_fd=None, dst_dir_fd=None):
+    if not did_mut_o[0] and src == "stale.toml" and dst.startswith(".bak."):
+        did_mut_o[0] = True
+        with open(o2b_path, "wb") as fh:
+            fh.write(mut_orphan)
+    return orig_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+with mock.patch.object(os, "rename", side_effect=mutate_orphan_before_rename):
+    rc2b, _o2b, err2b = run_sync(fd2b, mir2b, c2b)
+assert rc2b == 2 and did_mut_o[0] and "changed concurrently" in err2b, f"rc={rc2b} err={err2b!r}"
+assert open(o2b_path, "rb").read() == mut_orphan, "concurrent orphan edit lost!"
+
+# 3. R2-B3-F09: concurrent unmanaged mark.toml appearing after case-backup rename.
+fd3, c3 = make_fleet("tx-race-dest", [("mark", "review_cli")])
+mir3 = os.path.join(tmpd, "mir-race-dest")
+os.makedirs(mir3)
+with open(os.path.join(mir3, "MARK.toml"), "wb") as fh:
+    fh.write(old_mark)
+unmanaged_dest = b"# unmanaged\n"
+ci_fs = is_case_insensitive_dir(mir3)
+def race_create_dest(src, dst, src_dir_fd=None, dst_dir_fd=None):
+    res = orig_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+    if src == "MARK.toml" and dst.startswith(".bak."):
+        with open(os.path.join(mir3, "mark.toml"), "wb") as fh:
+            fh.write(unmanaged_dest)
+    return res
+with mock.patch.object(os, "rename", side_effect=race_create_dest):
+    rc3, _o3, err3 = run_sync(fd3, mir3, c3)
+assert rc3 == 2, f"expected rc=2 on concurrent dest creation, got {rc3}"
+assert open(os.path.join(mir3, "mark.toml"), "rb").read() == unmanaged_dest
+inv3 = sorted(os.listdir(mir3))
+if ci_fs:
+    baks3 = [n for n in inv3 if n.startswith(".bak.")]
+    assert len(baks3) == 1 and inv3 == sorted(["mark.toml", baks3[0]]), f"unexpected CI inventory: {inv3!r}"
+    assert open(os.path.join(mir3, baks3[0]), "rb").read() == old_mark
+    assert "INCOMPLETE" in err3, f"expected incomplete rollback diagnostic on CI FS: {err3!r}"
+else:
+    assert inv3 == ["MARK.toml", "mark.toml"], f"unexpected CS inventory: {inv3!r}"
+    assert open(os.path.join(mir3, "MARK.toml"), "rb").read() == old_mark
+    assert "rolled back" in err3, f"expected clean rollback diagnostic on CS FS: {err3!r}"
+
+# 4. R2-B3-F08: hard-linked managed orphan sharing inode with active mirror is refused with exact diagnostic.
+fd4, c4 = make_fleet("tx-hl-orphan", [("mark", "review_cli")])
+mir4 = os.path.join(tmpd, "mir-hl-orphan")
+os.makedirs(mir4)
+with open(os.path.join(mir4, "mark.toml"), "wb") as fh:
+    fh.write(old_mark)
+os.link(os.path.join(mir4, "mark.toml"), os.path.join(mir4, "orphan.toml"))
+rc4, _o4, err4 = run_sync(fd4, mir4, c4)
+assert rc4 == 2 and "hard-linked" in err4 and "sharing inode" in err4, f"rc={rc4} err={err4!r}"
+assert sorted(os.listdir(mir4)) == ["mark.toml", "orphan.toml"]
+
+# 5. R2-B2-F10: unlink(stg_name) fails after os.link() -> publication IS still journaled & rolled back.
+fd5, c5 = make_fleet("tx-unlink-fail", [("mark", "review_cli")])
+mir5 = os.path.join(tmpd, "mir-unlink-fail")
+os.makedirs(mir5)
+with open(os.path.join(mir5, "mark.toml"), "wb") as fh:
+    fh.write(old_mark)
+fail_stg = [None]
+def fail_stg_unlink(path, dir_fd=None):
+    if isinstance(path, str) and path.startswith(".stg."):
+        fail_stg[0] = path
+        raise OSError(errno.EIO, "injected staging unlink failure")
+    return orig_unlink(path, dir_fd=dir_fd) if dir_fd is not None else orig_unlink(path)
+with mock.patch.object(os, "unlink", side_effect=fail_stg_unlink):
+    rc5, _o5, err5 = run_sync(fd5, mir5, c5)
+assert rc5 == 2 and fail_stg[0] is not None and "INCOMPLETE" in err5 and "staging" in err5, f"rc={rc5} err={err5!r}"
+assert open(os.path.join(mir5, "mark.toml"), "rb").read() == old_mark, "original mark.toml not restored after staging unlink failure!"
+
+# 6. R2-B2-F13: same-inode user edit during rollback, missing destination, and tampered backup all report INCOMPLETE.
+fd6, c6 = make_fleet("tx-rb-edit", [("mark", "review_cli"), ("posca", "executor")])
+mir6 = os.path.join(tmpd, "mir-rb-edit")
+os.makedirs(mir6)
+with open(os.path.join(mir6, "mark.toml"), "wb") as fh:
+    fh.write(old_mark)
+user_edit6 = b"SAME-INODE USER EDIT\n"
+did_edit6 = [False]
+def edit_then_fail_posca(path, flags, mode=0o777, dir_fd=None):
+    if not did_edit6[0] and isinstance(path, str) and path.startswith(".stg.") and (flags & os.O_CREAT):
+        if os.path.exists(os.path.join(mir6, "mark.toml")) and open(os.path.join(mir6, "mark.toml"), "rb").read() != old_mark:
+            did_edit6[0] = True
+            with open(os.path.join(mir6, "mark.toml"), "wb") as fh:
+                fh.write(user_edit6)
+            raise OSError(errno.EIO, "fail second role")
+    return orig_open(path, flags, mode, dir_fd=dir_fd) if dir_fd is not None else orig_open(path, flags, mode)
+with mock.patch.object(os, "open", side_effect=edit_then_fail_posca):
+    rc6, _o6, err6 = run_sync(fd6, mir6, c6)
+assert rc6 == 2 and did_edit6[0] and "INCOMPLETE" in err6, f"rc={rc6} err={err6!r}"
+assert open(os.path.join(mir6, "mark.toml"), "rb").read() == user_edit6, "same-inode user edit discarded!"
+
+# Missing installed destination before rollback:
+fd6b, c6b = make_fleet("tx-rb-missing", [("mark", "review_cli"), ("posca", "executor")])
+mir6b = os.path.join(tmpd, "mir-rb-missing")
+os.makedirs(mir6b)
+with open(os.path.join(mir6b, "mark.toml"), "wb") as fh:
+    fh.write(old_mark)
+did_rm6b = [False]
+def rm_then_fail_posca(path, flags, mode=0o777, dir_fd=None):
+    if not did_rm6b[0] and isinstance(path, str) and path.startswith(".stg.") and (flags & os.O_CREAT):
+        if os.path.exists(os.path.join(mir6b, "mark.toml")) and open(os.path.join(mir6b, "mark.toml"), "rb").read() != old_mark:
+            did_rm6b[0] = True
+            os.unlink(os.path.join(mir6b, "mark.toml"))
+            raise OSError(errno.EIO, "fail second role")
+    return orig_open(path, flags, mode, dir_fd=dir_fd) if dir_fd is not None else orig_open(path, flags, mode)
+with mock.patch.object(os, "open", side_effect=rm_then_fail_posca):
+    rc6b, _o6b, err6b = run_sync(fd6b, mir6b, c6b)
+assert rc6b == 2 and did_rm6b[0] and "INCOMPLETE" in err6b and "disappeared" in err6b, f"rc={rc6b} err={err6b!r}"
+
+# Tampered retained backup before rollback:
+fd6c, c6c = make_fleet("tx-rb-tamper", [("mark", "review_cli"), ("posca", "executor")])
+mir6c = os.path.join(tmpd, "mir-rb-tamper")
+os.makedirs(mir6c)
+with open(os.path.join(mir6c, "mark.toml"), "wb") as fh:
+    fh.write(old_mark)
+did_t6c = [False]
+def tamper_then_fail_posca(path, flags, mode=0o777, dir_fd=None):
+    if not did_t6c[0] and isinstance(path, str) and path.startswith(".stg.") and (flags & os.O_CREAT):
+        if os.path.exists(os.path.join(mir6c, "mark.toml")) and open(os.path.join(mir6c, "mark.toml"), "rb").read() != old_mark:
+            did_t6c[0] = True
+            for n in os.listdir(mir6c):
+                if n.startswith(".bak."):
+                    with open(os.path.join(mir6c, n), "wb") as fh:
+                        fh.write(b"TAMPERED BACKUP")
+            raise OSError(errno.EIO, "fail second role")
+    return orig_open(path, flags, mode, dir_fd=dir_fd) if dir_fd is not None else orig_open(path, flags, mode)
+with mock.patch.object(os, "open", side_effect=tamper_then_fail_posca):
+    rc6c, _o6c, err6c = run_sync(fd6c, mir6c, c6c)
+assert rc6c == 2 and did_t6c[0] and "INCOMPLETE" in err6c and "retained backup" in err6c, f"rc={rc6c} err={err6c!r}"
+
+# 7. R2-B2-F14: SIGTERM during commit backup cleanup still finishes cleanup, restores handlers, reports signal.
+fd7, c7 = make_fleet("tx-sig-cleanup", [("mark", "review_cli"), ("posca", "executor")])
+mir7 = os.path.join(tmpd, "mir-sig-cleanup")
+os.makedirs(mir7)
+with open(os.path.join(mir7, "mark.toml"), "wb") as fh:
+    fh.write(old_mark)
+with open(os.path.join(mir7, "posca.toml"), "wb") as fh:
+    fh.write(old_mark.replace(b'"mark"', b'"posca"'))
+prev_int = signal.getsignal(signal.SIGINT)
+prev_term = signal.getsignal(signal.SIGTERM)
+prev_hup = signal.getsignal(signal.SIGHUP)
+sent_cleanup_sig = [False]
+def sig_during_bak_unlink(path, dir_fd=None):
+    res = orig_unlink(path, dir_fd=dir_fd) if dir_fd is not None else orig_unlink(path)
+    if not sent_cleanup_sig[0] and isinstance(path, str) and path.startswith(".bak."):
+        sent_cleanup_sig[0] = True
+        os.kill(os.getpid(), signal.SIGTERM)
+    return res
+with mock.patch.object(os, "unlink", side_effect=sig_during_bak_unlink):
+    rc7, _o7, err7 = run_sync(fd7, mir7, c7)
+assert sent_cleanup_sig[0] and rc7 == 143 and "post-commit cleanup" in err7, f"rc={rc7} err={err7!r}"
+assert sorted(os.listdir(mir7)) == ["mark.toml", "posca.toml"], f"stranded backups: {os.listdir(mir7)!r}"
+assert signal.getsignal(signal.SIGINT) == prev_int
+assert signal.getsignal(signal.SIGTERM) == prev_term
+assert signal.getsignal(signal.SIGHUP) == prev_hup
+
+# 8. R2-B2-F15: byte-identical mirror with mode 0666 is STALE on --check and normalized on sync.
+fd8, c8 = make_fleet("tx-mode-drift", [("mark", "review_cli")])
+mir8 = os.path.join(tmpd, "mir-mode-drift")
+os.makedirs(mir8)
+rc8a, _o8a, _e8a = run_sync(fd8, mir8, c8)
+assert rc8a == 0
+os.chmod(os.path.join(mir8, "mark.toml"), 0o666)
+rc8b, out8b, _e8b = run_sync(fd8, mir8, c8, check_flag="1")
+assert rc8b == 1 and "STALE" in out8b, f"mode drift not detected: rc={rc8b} out={out8b!r}"
+rc8c, _o8c, _e8c = run_sync(fd8, mir8, c8)
+assert rc8c == 0 and stat.S_IMODE(os.lstat(os.path.join(mir8, "mark.toml")).st_mode) == 0o644
+rc8d, _o8d, _e8d = run_sync(fd8, mir8, c8, check_flag="1")
+assert rc8d == 0
+
+# 9. R2-B2-F16: 240-byte managed orphan stem prunes cleanly using bounded backup basename.
+fd9, c9 = make_fleet("tx-long-orphan", [("mark", "review_cli")])
+mir9 = os.path.join(tmpd, "mir-long-orphan")
+os.makedirs(mir9)
+long_name = ("a" * 240) + ".toml"
+with open(os.path.join(mir9, long_name), "wb") as fh:
+    fh.write(old_mark)
+rc9, _o9, err9 = run_sync(fd9, mir9, c9)
+assert rc9 == 0, f"long orphan prune failed: rc={rc9} err={err9!r}"
+assert sorted(os.listdir(mir9)) == ["mark.toml"]
+PY
+then
+  ok "B3-M6 / R2-B2-F10..F16: transactional mirror rollback (ENOSPC zero-alloc, staging unlink, races, tamper, cleanup SIGTERM, mode drift, 240B orphan)"
+else
+  bad "B3-M6 / R2-B2-F10..F16: transactional mirror fault-injection test failed"
+fi
+
+# B3-H1 / R2-B3-F14: extract and execute the ACTUAL trap definitions from all 6 test scripts.
+if python3 -I -B - "$REPO_ROOT" "$TMPD" "$TEST_BASH" <<'PY'
+import os, re, subprocess, sys
+repo_root, tmpd, test_bash = sys.argv[1], sys.argv[2], sys.argv[3]
+scripts = (
+    "tests/grok-hooks-registration.test.sh",
+    "tests/guardrails.sh",
+    "tests/hook-e2e.test.sh",
+    "tests/p1-bypass.test.sh",
+    "tests/p3-gate-scope.test.sh",
+    "tests/p3-lib-hardening.test.sh",
+)
+for rel in scripts:
+    text = open(os.path.join(repo_root, rel), encoding="utf-8").read()
+    m = re.search(r"((?:probe_dir=\"\"\n)?(?:_FIND_CLEANED=0|_CLEANED=0)\n.*?trap '.*?' TERM)", text, re.S)
+    assert m, f"could not extract trap block from {rel}"
+    snippet = m.group(1)
+    if rel == "tests/guardrails.sh":
+        assert "probe_dir" in snippet, "guardrails.sh cleanup missing probe_dir"
+    probe = os.path.join(tmpd, "trap-" + os.path.basename(rel))
+    with open(probe, "w", encoding="utf-8") as fh:
+        fh.write(
+            "#!/usr/bin/env bash\n"
+            "set -uo pipefail\n"
+            "TMPD='/stub/tmpd'\nTMP_ROOT='/stub/tmproot'\nfind_tmp='/stub/find'\n"
+            "rm() { printf 'CLEANUP:%s\\n' \"$*\"; }\n"
+            "chmod() { :; }\n"
+            + snippet + "\n"
+            "probe_dir='/stub/probe'\n"
+            'kill "-$1" $$\n'
+            "echo RESUMED\n"
+        )
+    os.chmod(probe, 0o755)
+    for sig, want_rc in (("INT", 130), ("TERM", 143)):
+        r = subprocess.run([test_bash, probe, sig], capture_output=True, text=True, timeout=5)
+        lines = [ln for ln in r.stdout.splitlines() if ln]
+        assert r.returncode == want_rc, f"{rel} {sig}: rc={r.returncode} want={want_rc} out={r.stdout!r} err={r.stderr!r}"
+        assert "RESUMED" not in lines, f"{rel} {sig}: resumed after signal!"
+        if rel == "tests/guardrails.sh":
+            assert lines == ["CLEANUP:-f -- /stub/find", "CLEANUP:-rf -- /stub/probe"], f"{rel} {sig}: unexpected output {lines!r}"
+        else:
+            assert len(lines) == 1 and lines[0].startswith("CLEANUP:-rf -- /stub/"), f"{rel} {sig}: unexpected output {lines!r}"
+PY
+then
+  ok "B3-H1 / R2-B3-F14: extracted real INT/TERM traps from all 6 test scripts exit 130/143 without resuming"
+else
+  bad "B3-H1 / R2-B3-F14: extracted trap verification failed"
+fi
+
 echo "==> tools/pin-clis.sh tests"
 
 PIN_FLEET="$TMPD/pin-fleet"

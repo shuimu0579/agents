@@ -17,7 +17,7 @@ Meanwhile, unifying external dispatch into `hooks/lib/py/cli_dispatch.py` (`F18`
 enabled per-attempt `<backend>:<model>` chains in `config/cli-routes.tsv`.
 
 The number `0025` preserves the identifier assigned during the 2026-12-21 Grill review
-(`F15`) and already cited by `AGENTS.md`, `docs/agent-output-contract.md`, role
+(`F15`) and already cited by `docs/fleet-handbook.md`, `docs/agent-output-contract.md`, role
 definitions, and tests (`0023`–`0024` remain unallocated).
 
 Should `pullo` be re-routed to an independent vendor quota pool, or retired with
@@ -117,5 +117,5 @@ implemented in `eeeeb3b`.
   [0019](0019-pin-orchestrator-effort-in-wrapper.md)
 * Implementation: `config/agent-contract.tsv`, `config/cli-routes.tsv`,
   `hooks/lib/py/cli_dispatch.py`, `vorenus.md`, `docs/agent-output-contract.md`,
-  `AGENTS.md`, `tests/hooks.test.sh`, `tests/p3-gate-scope.test.sh`,
+  `docs/fleet-handbook.md`, `tests/hooks.test.sh`, `tests/p3-gate-scope.test.sh`,
   `tests/cli_dispatch_test.py`, `tests/agent-cli.test.sh`

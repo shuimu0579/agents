@@ -723,7 +723,6 @@ class CliDispatchUnitTests(unittest.TestCase):
             ("unclosed", b'api_key="L1_SEC\nL3_TAIL\n'),
             ("unclosed_spaces", b'api_key="L1_SEC\n  \n  L3_TAIL"\n'),
             ("esc_nl_ml", b'api_key="L1_SEC\\nL2_SEC\nL3_TAIL"\n'),
-            ("trunc70k", b'api_key="' + (b"A" * 70000) + b'\nL3_TAIL"\n'),
         ):
             out = cd._tail_summary_fd(io.BytesIO(payload))
             for tok in ("L1_SEC", "L2_SEC", "L3_TAIL"):
@@ -782,108 +781,322 @@ class CliDispatchUnitTests(unittest.TestCase):
         self.assertNotIn("L1_SEC", r2_4_80k_ml)
         self.assertNotIn("L3_TAIL", r2_4_80k_ml)
 
-        # Round 6 follow-up: scheme-prefixed assignments, escaped bare/quoted values, multiline JSON/YAML, and oversized pending keys.
-        for payload, want in (
-            (b"access_token=Bearer SYNTHETIC_TOKEN_12345\n", "access_token=[REDACTED]"),
-            (b"token: Basic YWJjZGVmZ2hp\n", "token: [REDACTED]"),
-            (b'access_token=Bearer "SYNTHETIC TOKEN" ok\n', "access_token=[REDACTED] ok"),
-            (b"access_token=Bearer\nSYNTHETIC_TOKEN_12345\n", "[REDACTED]"),
-            (b"Authorization:\nBearer SYNTHETIC_TOKEN_12345\n", "[REDACTED]"),
-            (b"password=first\\ PRIVATE_TAIL\n", "password=[REDACTED]"),
-            (b"password=first\\,PRIVATE_TAIL, ok=1\n", "password=[REDACTED]"),
-            (b"password=val, ok=1\n", "password=[REDACTED]"),
-            (b"password=first\\\nPRIVATE_TAIL\n", "[REDACTED]"),
-            (b'password=\\"PRIVATE_HEAD\\"\n', "password=[REDACTED]"),
-            (b'password=\\"PRIVATE HEAD\\" ok\n', "password=[REDACTED] ok"),
-            (b'{\\"password\\":\\"PRIVATE_HEAD\\",\\"ok\\":1}\n', '{\\"password\\":[REDACTED],\\"ok\\":1}'),
-            (b'password=\\"UNCLOSED\nPRIVATE_TAIL\\"\n', "[REDACTED]"),
-            (b'password=\\\\"PRIVATE_HEAD\\\\"\n', "password=[REDACTED]"),
-            (b'{"api_key":\n"PRIVATE_TAIL"}\n', "[REDACTED]"),
-            (b'{"api_key":  \n  \n  "PRIVATE_TAIL"}\n', "[REDACTED]"),
-            (b"password: |\n  SECRET_L1\n  SECRET_L2\n", "[REDACTED]"),
-            (b"api_key=val\nsafe next line\n", "safe next line"),
-            (b'{"api_key": "val", "ok": 1}\nsafe\n', "safe"),
-            # Round 7 follow-up: ]/)/} regression guard, standalone auth, YAML block/comment/anchor/tag, doubled '', glued quotes.
-            (b"password=abc]PRIVATE_TAIL\n", "password=[REDACTED]"),
-            (b"password=abc)PRIVATE_TAIL\n", "password=[REDACTED]"),
-            (b"password=abc}PRIVATE_TAIL\n", "password=[REDACTED]"),
-            (b'{"password":abc}\n', '{"password":[REDACTED]}'),
-            (b"Bearer\nPRIVATE_TAIL\n", "[REDACTED]"),
-            (b"Basic\nPRIVATE_TAIL\n", "[REDACTED]"),
-            (b'Bearer "PRIVATE_HEAD\nPRIVATE_TAIL"\n', "[REDACTED]"),
-            (b'Basic "PRIVATE_HEAD\nPRIVATE_TAIL"\n', "[REDACTED]"),
-            (b'Bearer "PRIVATE_HEAD" ok\n', "Bearer [REDACTED] ok"),
-            (b"a basic error occurred\n", "a basic error occurred"),
-            (b"password: |2-\n  PRIVATE_TAIL\n", "[REDACTED]"),
-            (b"password: >2+\n  PRIVATE_TAIL\n", "[REDACTED]"),
-            (b"password: # note\n  PRIVATE_TAIL\n", "[REDACTED]"),
-            (b"password: &anc\n  PRIVATE_TAIL\n", "[REDACTED]"),
-            (b'password: !!str "PRIVATE_TAIL"\n', "password: [REDACTED]"),
-            (b"password: 'abc''PRIVATE_TAIL'\n", "password: [REDACTED]"),
-            (b"password: 'abc''PRIVATE_TAIL\nMORE\n", "[REDACTED]"),
-            (b'password="abc""PRIVATE_TAIL"\n', "password=[REDACTED]"),
-            (b'password="abc"PRIVATE_TAIL\n', "password=[REDACTED]"),
-            (b"api_key='' ok\n", "api_key=[REDACTED] ok"),
-            # Round 8 follow-up: fail-closed single-regex overlap cases.
-            (b"Bearer token: PRIVATE_TAIL\n", "Bearer token: [REDACTED]"),
-            (b"Bearer value: PRIVATE_TAIL\n", "Bearer [REDACTED]"),
-            (b"Bearer Bearer PRIVATE_TAIL\n", "Bearer [REDACTED]"),
-            (b"Basic YTpi\n", "Basic [REDACTED]"),
-            (b"basic YTpi\n", "basic [REDACTED]"),
-            (b"Basic ajpq\n", "Basic [REDACTED]"),
-            (b"a basic error: something happened\n", "a basic error: something happened"),
-            (b"password=abc}}PRIVATE_TAIL\n", "password=[REDACTED]"),
-            (b"password=}PRIVATE_TAIL\n", "password=[REDACTED]"),
-            (b'{"a":{"password":abc}}\n', '{"a":{"password":[REDACTED]}}'),
-            (b"password: 'abc\\'' PRIVATE_TAIL'\n", "password: [REDACTED]"),
-            (b"password: 'abc\\'' PRIVATE_TAIL\nMORE_TAIL'\n", "[REDACTED]"),
-            (b'password=\\"abc\\"PRIVATE_TAIL\n', "password=[REDACTED]"),
-            (b'password=\\"abc\\"PRIVATE_TAIL\nMORE\n', "[REDACTED]"),
-            # Round 9 follow-up: unified prefix loop, bare ,/; fail-closed, short Basic base64 vs prose.
-            (b"Authorization: Bearer token= PRIVATE_TAIL\n", "Authorization: [REDACTED]"),
-            (b"Authorization: Bearer Bearer PRIVATE_TAIL\n", "Authorization: [REDACTED]"),
-            (b"password: !!str Bearer PRIVATE_TAIL\n", "password: [REDACTED]"),
-            (b"password: &anc !!str Bearer\nPRIVATE_TAIL\n", "[REDACTED]"),
-            (b"basic ajpq\n", "basic [REDACTED]"),
-            (b"bAsIc ajpq\n", "bAsIc [REDACTED]"),
-            (b"Basic a:b\n", "Basic [REDACTED]"),
-            (b"Basic error occurred\n", "Basic error occurred"),
-            (b"a basic question remains\n", "a basic question remains"),
-            (b"a basic error: password=SECRET\n", "a basic error: password=[REDACTED]"),
-            (b"password: abc,PRIVATE_TAIL\n", "password: [REDACTED]"),
-            (b"password: abc, PRIVATE_TAIL\n", "password: [REDACTED]"),
-            (b"password=abc;PRIVATE_TAIL\n", "password=[REDACTED]"),
-            # Round 10: unquoted space-separated secrets and AWS secret access keys.
-            (b"password: my secret value\n", "password: [REDACTED]"),
-            (b"password=hello world\n", "password=[REDACTED]"),
-            (b"Authorization: Bearer abc def\n", "Authorization: [REDACTED]"),
-            (b"token: abc def\n", "token: [REDACTED]"),
-            (b"api_key=val extra\n", "api_key=[REDACTED]"),
-            (b"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n", "AWS_SECRET_ACCESS_KEY=[REDACTED]"),
-            (b"aws_secret_access_key=SYNTHETIC_AWS_SECRET\n", "aws_secret_access_key=[REDACTED]"),
-            (b"secret_access_key=SYNTHETIC_AWS_SECRET\n", "secret_access_key=[REDACTED]"),
-            (b"password: \"my secret value\"\n", "password: [REDACTED]"),
-            (b"token=x token=y\n", "token=[REDACTED] token=[REDACTED]"),
+        # Round 6-10 + Round 2 follow-up: per-fixture (payload, want, leaks) tuples (R2-B3-F13).
+        for payload, want, leaks in (
+            (b"access_token=Bearer SYNTHETIC_TOKEN_12345\n", "access_token=[REDACTED]", ("SYNTHETIC_TOKEN_12345",)),
+            (b"token: Basic YWJjZGVmZ2hp\n", "token: [REDACTED]", ("YWJjZGVmZ2hp",)),
+            (b'access_token=Bearer "SYNTHETIC TOKEN" ok\n', "access_token=[REDACTED] ok", ("SYNTHETIC TOKEN",)),
+            (b"access_token=Bearer\nSYNTHETIC_TOKEN_12345\n", "[REDACTED]", ("SYNTHETIC_TOKEN_12345",)),
+            (b"Authorization:\nBearer SYNTHETIC_TOKEN_12345\n", "[REDACTED]", ("SYNTHETIC_TOKEN_12345",)),
+            (b"password=first\\ PRIVATE_TAIL\n", "password=[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password=first\\,PRIVATE_TAIL, ok=1\n", "password=[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password=val, ok=1\n", "password=[REDACTED]", ("val",)),
+            (b"password=first\\\nPRIVATE_TAIL\n", "[REDACTED]", ("PRIVATE_TAIL",)),
+            (b'password=\\"PRIVATE_HEAD\\"\n', "password=[REDACTED]", ("PRIVATE_HEAD",)),
+            (b'password=\\"PRIVATE HEAD\\" ok\n', "password=[REDACTED] ok", ("PRIVATE HEAD",)),
+            (b'{\\"password\\":\\"PRIVATE_HEAD\\",\\"ok\\":1}\n', '{\\"password\\":[REDACTED],\\"ok\\":1}', ("PRIVATE_HEAD",)),
+            (b'password=\\"UNCLOSED\nPRIVATE_TAIL\\"\n', "[REDACTED]", ("PRIVATE_TAIL",)),
+            (b'password=\\\\"PRIVATE_HEAD\\\\"\n', "password=[REDACTED]", ("PRIVATE_HEAD",)),
+            (b'{"api_key":\n"PRIVATE_TAIL"}\n', "[REDACTED]", ("PRIVATE_TAIL",)),
+            (b'{"api_key":  \n  \n  "PRIVATE_TAIL"}\n', "[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password: |\n  SECRET_L1\n  SECRET_L2\n", "[REDACTED]", ("SECRET_L1", "SECRET_L2")),
+            (b"api_key=val\nsafe next line\n", "safe next line", ("val",)),
+            (b'{"api_key": "val", "ok": 1}\nsafe\n', "safe", ("val",)),
+            (b"password=abc]PRIVATE_TAIL\n", "password=[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password=abc)PRIVATE_TAIL\n", "password=[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password=abc}PRIVATE_TAIL\n", "password=[REDACTED]", ("PRIVATE_TAIL",)),
+            (b'{"password":abc}\n', '{"password":[REDACTED]}', ("abc",)),
+            (b"Bearer\nPRIVATE_TAIL\n", "[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"Basic\nPRIVATE_TAIL\n", "[REDACTED]", ("PRIVATE_TAIL",)),
+            (b'Bearer "PRIVATE_HEAD\nPRIVATE_TAIL"\n', "[REDACTED]", ("PRIVATE_HEAD", "PRIVATE_TAIL")),
+            (b'Basic "PRIVATE_HEAD\nPRIVATE_TAIL"\n', "[REDACTED]", ("PRIVATE_HEAD", "PRIVATE_TAIL")),
+            (b'Bearer "PRIVATE_HEAD" ok\n', "Bearer [REDACTED] ok", ("PRIVATE_HEAD",)),
+            (b"a basic error occurred\n", "a basic error occurred", ()),
+            (b"password: |2-\n  PRIVATE_TAIL\n", "[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password: >2+\n  PRIVATE_TAIL\n", "[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password: # note\n  PRIVATE_TAIL\n", "[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password: &anc\n  PRIVATE_TAIL\n", "[REDACTED]", ("PRIVATE_TAIL",)),
+            (b'password: !!str "PRIVATE_TAIL"\n', "password: [REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password: 'abc''PRIVATE_TAIL'\n", "password: [REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password: 'abc''PRIVATE_TAIL\nMORE\n", "[REDACTED]", ("PRIVATE_TAIL", "MORE")),
+            (b'password="abc""PRIVATE_TAIL"\n', "password=[REDACTED]", ("PRIVATE_TAIL",)),
+            (b'password="abc"PRIVATE_TAIL\n', "password=[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"api_key='' ok\n", "api_key=[REDACTED] ok", ()),
+            (b"Bearer token: PRIVATE_TAIL\n", "Bearer token: [REDACTED]", ("PRIVATE_TAIL",)),
+            (b"Bearer value: PRIVATE_TAIL\n", "Bearer [REDACTED]", ("PRIVATE_TAIL",)),
+            (b"Bearer Bearer PRIVATE_TAIL\n", "Bearer [REDACTED]", ("PRIVATE_TAIL",)),
+            (b"Basic YTpi\n", "Basic [REDACTED]", ("YTpi",)),
+            (b"basic YTpi\n", "basic [REDACTED]", ("YTpi",)),
+            (b"Basic ajpq\n", "Basic [REDACTED]", ("ajpq",)),
+            (b"a basic error: something happened\n", "a basic error: something happened", ()),
+            (b"password=abc}}PRIVATE_TAIL\n", "password=[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password=}PRIVATE_TAIL\n", "password=[REDACTED]", ("PRIVATE_TAIL",)),
+            (b'{"a":{"password":abc}}\n', '{"a":{"password":[REDACTED]}}', ("abc",)),
+            (b"password: 'abc\\'' PRIVATE_TAIL'\n", "password: [REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password: 'abc\\'' PRIVATE_TAIL\nMORE_TAIL'\n", "[REDACTED]", ("PRIVATE_TAIL", "MORE_TAIL")),
+            (b'password=\\"abc\\"PRIVATE_TAIL\n', "password=[REDACTED]", ("PRIVATE_TAIL",)),
+            (b'password=\\"abc\\"PRIVATE_TAIL\nMORE\n', "[REDACTED]", ("PRIVATE_TAIL", "MORE")),
+            (b"Authorization: Bearer token= PRIVATE_TAIL\n", "Authorization: [REDACTED]", ("PRIVATE_TAIL",)),
+            (b"Authorization: Bearer Bearer PRIVATE_TAIL\n", "Authorization: [REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password: !!str Bearer PRIVATE_TAIL\n", "password: [REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password: &anc !!str Bearer\nPRIVATE_TAIL\n", "[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"basic ajpq\n", "basic [REDACTED]", ("ajpq",)),
+            (b"bAsIc ajpq\n", "bAsIc [REDACTED]", ("ajpq",)),
+            (b"Basic a:b\n", "Basic [REDACTED]", ("a:b",)),
+            (b"Basic error occurred\n", "Basic error occurred", ()),
+            (b"a basic question remains\n", "a basic question remains", ()),
+            (b"a basic error: password=SECRET\n", "a basic error: password=[REDACTED]", ("SECRET",)),
+            (b"password: abc,PRIVATE_TAIL\n", "password: [REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password: abc, PRIVATE_TAIL\n", "password: [REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password=abc;PRIVATE_TAIL\n", "password=[REDACTED]", ("PRIVATE_TAIL",)),
+            (b"password: my secret value\n", "password: [REDACTED]", ("secret value",)),
+            (b"password=hello world\n", "password=[REDACTED]", ("hello world",)),
+            (b"Authorization: Bearer abc def\n", "Authorization: [REDACTED]", ("abc def",)),
+            (b"token: abc def\n", "token: [REDACTED]", ("abc def",)),
+            (b"api_key=val extra\n", "api_key=[REDACTED]", ("val", "extra")),
+            (b"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n", "AWS_SECRET_ACCESS_KEY=[REDACTED]", ("EXAMPLEKEY",)),
+            (b"aws_secret_access_key=SYNTHETIC_AWS_SECRET\n", "aws_secret_access_key=[REDACTED]", ("SYNTHETIC_AWS_SECRET",)),
+            (b"secret_access_key=SYNTHETIC_AWS_SECRET\n", "secret_access_key=[REDACTED]", ("SYNTHETIC_AWS_SECRET",)),
+            (b'password: "my secret value"\n', "password: [REDACTED]", ("secret value",)),
+            (b"token=x token=y\n", "token=[REDACTED] token=[REDACTED]", ()),
+            (b"password: my basic passphrase here\n", "password: [REDACTED]", ("passphrase",)),
+            (b"password=foo basic bar baz\n", "password=[REDACTED]", ("bar baz",)),
+            (b"Authorization: Bearer abc basic bar leaked\n", "Authorization: [REDACTED]", ("bar leaked",)),
+            (b"AWS_SECRET_ACCESS_KEY=part1 basic leaked tail\n", "AWS_SECRET_ACCESS_KEY=[REDACTED]", ("leaked tail",)),
+            (b"password=abc} secret_tail\n", "password=[REDACTED]", ("secret_tail",)),
+            (b"password=abc}, secret_tail\n", "password=[REDACTED]", ("secret_tail",)),
+            (b"password=} secret_tail\n", "password=[REDACTED]", ("secret_tail",)),
+            (b"SECRET_KEY=my_django_secret_value\n", "SECRET_KEY=[REDACTED]", ("my_django_secret_value",)),
+            (b"AWS_SECRET_KEY=SYNTHETIC_AWS_SECRET\n", "AWS_SECRET_KEY=[REDACTED]", ("SYNTHETIC_AWS_SECRET",)),
+            (b"AWS_ACCESS_KEY_ID=ASIAIOSFODNN7EXAMPLE\n", "AWS_ACCESS_KEY_ID=[REDACTED]", ("ASIAIOSFODNN7EXAMPLE",)),
+            (b"PASSWD=supersecret\n", "PASSWD=[REDACTED]", ("supersecret",)),
+            (b"Cookie: session=abc\n", "Cookie: [REDACTED]", ("session=abc",)),
+            (b"https://alice:SuperSecretPass@example.com/repo.git\n", "https://alice:[REDACTED]@example.com/repo.git", ("SuperSecretPass",)),
+            # Codex Round-1 & Round-2 regressions (B2-H1..H3, B2-M2..M3, R2-B2-F01..F05, R2-B3-F12):
+            (b"redis://:DEMO_VALUE@localhost:6379/0\n", "redis://:[REDACTED]@localhost:6379/0", ("DEMO_VALUE",)),
+            (b"https://user:DemoCookie=Other@example.test\n", "https://user:[REDACTED]@example.test", ("DemoCookie", "Other")),
+            (b"https://alice:p,1;2'3)4@example.test/r\n", "https://alice:[REDACTED]@example.test/r", ("p,1;2'3)4",)),
+            (b"https://MYTOKEN@example.test/x\n", "https://[REDACTED]@example.test/x", ("MYTOKEN",)),
+            (b"HTTPS://alice:SECRETPW@[::1]:8443/x\n", "HTTPS://alice:[REDACTED]@[::1]:8443/x", ("SECRETPW",)),
+            (b'Cookie: token="DEMO1"; sid=DEMO2\n', "Cookie: [REDACTED]", ("DEMO1", "DEMO2")),
+            (b'Set-Cookie: a="1"; b=2; HttpOnly\n', "Set-Cookie: [REDACTED]", ('a="1"', "b=2", "HttpOnly")),
+            (b"Cookie: session=DEMO; token=\nOTHER\n", "[REDACTED]", ("DEMO", "OTHER")),
+            (b'Cookie="a=DEMO"; b=OTHER\n', "Cookie=[REDACTED]", ("DEMO", "OTHER")),
+            (b'{"msg":"password=abc}, secret_tail"}\n', '{"msg":"password=[REDACTED]', ("abc", "secret_tail")),
+            (b'{"token":42,"status":401}\n', '{"token":[REDACTED],"status":401}', ("42",)),
+            (b'{"token":42,"status":401}\nretry failed\n', "retry failed", ("42",)),
+            (b'{"password":abc, PRIVATE_TAIL}\n', '{"password":[REDACTED]', ("abc", "PRIVATE_TAIL")),
+            (b'{"token":42} {"status":401}\n', '{"token":[REDACTED]} {"status":401}', ("42",)),
+            (b'{"token":42} {"status":401}\nretry failed\n', "retry failed", ("42",)),
+            (b'{"ok":1} password=abc} secret_tail\n', '{"ok":1} password=[REDACTED]', ("abc", "secret_tail")),
+            (b"dbPassword=DEMO\n", "dbPassword=[REDACTED]", ("DEMO",)),
+            (b"githubToken=DEMO\n", "githubToken=[REDACTED]", ("DEMO",)),
+            (b"myApiKey=DEMO\n", "myApiKey=[REDACTED]", ("DEMO",)),
+            (b"proxyAuthorization=DEMO\n", "proxyAuthorization=[REDACTED]", ("DEMO",)),
+            (b"mySecret=DEMO\n", "mySecret=[REDACTED]", ("DEMO",)),
+            (b"DBPASSWORD=DEMO\n", "DBPASSWORD=[REDACTED]", ("DEMO",)),
+            (b"nocookie=1 status=ok\n", "nocookie=1 status=ok", ()),
+            (b"nocookie=1 status=ok\nretry failed\n", "retry failed", ()),
+            (b"notoken=1\n", "notoken=1", ()),
+            (b"NOCOOKIE=1 NOTOKEN=1\n", "NOCOOKIE=1 NOTOKEN=1", ()),
         ):
-            self.assertEqual(cd._tail_summary_fd(io.BytesIO(payload)), want, f"payload={payload!r}")
             red = cd._tail_summary_fd(io.BytesIO(payload))
-            for leak in (b"secret value", b"hello world", b"abc def", b"EXAMPLEKEY", b"SYNTHETIC_AWS_SECRET"):
-                self.assertNotIn(leak.decode("ascii"), red, f"payload={payload!r} leaked {leak!r}")
+            self.assertEqual(red, want, f"payload={payload!r}")
+            for leak in leaks:
+                self.assertNotIn(leak, red, f"payload={payload!r} leaked {leak!r}")
 
-        # Output exceeding MAX_TAIL_SCAN_BYTES (1 MiB) returns oversized-output placeholder.
+        # Output exceeding MAX_TAIL_SCAN_BYTES (1 MiB) and ALL oversized lines (>64 KiB) fail closed (R2-B2-F03).
         over_1mb = b"safe\n" * (cd.MAX_TAIL_SCAN_BYTES // 4 + 10)
         self.assertEqual(cd._tail_summary_fd(io.BytesIO(over_1mb)), "<redacted-oversized-output>")
-        self.assertEqual(
-            cd._tail_summary_fd(io.BytesIO(b'api_key="' + (b"A" * 70000) + b'\nL3_TAIL"\n')),
-            "<redacted-oversized-line>",
-        )
-        self.assertEqual(
-            cd._tail_summary_fd(io.BytesIO((b"x" * 70000) + b" api_key:\nPRIVATE_TAIL\n")),
-            "<redacted-oversized-line>",
-        )
+        for ov_payload in (
+            b'api_key="' + (b"A" * 70000) + b'\nL3_TAIL"\n',
+            (b"x" * 70000) + b" api_key:\nPRIVATE_TAIL\n",
+            (b"x" * 70000) + b" Bearer\nLEAKED_NEXT_LINE\n",
+            (b"x" * 70000) + b" Basic\nLEAKED_NEXT_LINE\n",
+            (b"x" * 70000) + b" Bearer\x1b[0m\nDEMO_NEXT",
+            (b"x" * 70000) + b" \x1b[31mBasic\x1b[0m\nDEMO_NEXT",
+            (b"x" * 70000) + b" Bearer\x00\nDEMO_NEXT",
+            (b"x" * 70000) + " Bearer\u00a0\nDEMO_NEXT".encode("utf-8"),
+            (b"x" * 70000) + b" Bearer\x08\nDEMO_NEXT",
+            (b"x" * 70000) + b" Bearer\x7f\nDEMO_NEXT",
+            (b"x" * 70000) + " Bearer\u200b\nDEMO_NEXT".encode("utf-8"),
+            (b"x" * 70000) + b" Bearer\xff\nDEMO_NEXT",
+        ):
+            self.assertEqual(cd._tail_summary_fd(io.BytesIO(ov_payload)), "<redacted-oversized-line>", f"ov={ov_payload[-30:]!r}")
+
+    def test_build_backend_cmd_unknown_access_mode_returns_none(self):
+        self.assertEqual(cd.DEFAULT_ATTEMPT_TIMEOUT_SEC, 600.0)
+        for backend in ("agy", "codex", "grok"):
+            self.assertIsNone(cd.build_backend_cmd(backend, f"/usr/bin/{backend}", "m", "unknown", "hi"))
+
+    def test_run_chain_default_timeout_and_invalid_access_mode(self):
+        # B3-M8 / R2-B3-F11: isolate both timeout env vars across the entire method.
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("FLEET_CLI_ATTEMPT_TIMEOUT_SEC", "FLEET_CLI_HEARTBEAT_SEC")}
+        with unittest.mock.patch.dict(os.environ, clean_env, clear=True):
+            seen_timeouts = []
+            def fake_supervise(*args):
+                seen_timeouts.append(args[7])
+                return 0
+            with unittest.mock.patch.object(cd, "resolve_cli_bin", return_value=("/bin/true", 0)), \
+                 unittest.mock.patch.object(cd, "verify_pin", return_value=True), \
+                 unittest.mock.patch.object(cd, "_supervise_attempt", side_effect=fake_supervise):
+                rc = cd._run_chain(self.tmpd, "readonly", [("agy", "m")], "hi")
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_timeouts, [600.0])
+
+            # B2-L2: invalid access_mode reports access_mode error (not "unknown backend").
+            msgs = []
+            with unittest.mock.patch.object(cd, "resolve_cli_bin", return_value=("/bin/true", 0)), \
+                 unittest.mock.patch.object(cd, "verify_pin", return_value=True), \
+                 unittest.mock.patch.object(cd, "_write_stderr", lambda m, **kw: msgs.append(m)):
+                rc = cd._run_chain(self.tmpd, "bad-mode", [("agy", "m")], "hi")
+            self.assertEqual(rc, 2)
+            self.assertTrue(any("invalid access_mode" in m for m in msgs), f"msgs={msgs!r}")
+
+        # Separate invalid-env test (R2-B3-F11).
+        with unittest.mock.patch.dict(os.environ, {"FLEET_CLI_ATTEMPT_TIMEOUT_SEC": "0"}):
+            msgs = []
+            with unittest.mock.patch.object(cd, "_write_stderr", lambda m, **kw: msgs.append(m)):
+                rc = cd._run_chain(self.tmpd, "readonly", [("agy", "m")], "hi")
+            self.assertEqual(rc, 2)
+            self.assertTrue(any("invalid timeout setting" in m for m in msgs), f"msgs={msgs!r}")
+
+    def test_supervision_failure_aborts_fallback_without_synthesizing_zero(self):
+        # B2-M4 / R2-B2-F06..F08 / R2-B3-F10,F11: drive real _supervise_attempt() with mocked OS primitives.
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("FLEET_CLI_ATTEMPT_TIMEOUT_SEC", "FLEET_CLI_HEARTBEAT_SEC")}
+        class MockChild:
+            def __init__(self, pid=424242):
+                self.pid = pid
+                self.returncode = None
+
+        with unittest.mock.patch.dict(os.environ, clean_env, clear=True):
+            # 1. Non-waitid running polls send ZERO signals and return exact exit status (R2-B2-F06).
+            sigs = []
+            polls = [(0, 0), (0, 0), (424242, 3 << 8)]
+            def fake_waitpid_run(pid, opts):
+                return polls.pop(0)
+            wake_r, wake_w = os.pipe()
+            try:
+                real_hasattr = hasattr
+                with mock.patch.object(cd.subprocess, "Popen", return_value=MockChild()), \
+                     mock.patch.object(os, "waitpid", side_effect=fake_waitpid_run), \
+                     mock.patch.object(cd, "_killpg_safe", side_effect=lambda pg, s: sigs.append((pg, s)) or True), \
+                     mock.patch.object(cd.select, "select", return_value=([], [], [])):
+                    saved_waitid = getattr(os, "waitid", None)
+                    if saved_waitid is not None:
+                        delattr(os, "waitid")
+                    try:
+                        rc = cd._supervise_attempt(["true"], io.BytesIO(), 1, 2, "m", None, 30.0, 600.0, wake_r, lambda: None)
+                    finally:
+                        if saved_waitid is not None:
+                            setattr(os, "waitid", saved_waitid)
+                self.assertEqual(rc, 3)
+                # No SIGKILL while running (only post-exit residual group settle).
+                self.assertEqual(polls, [])
+                self.assertEqual(sigs[0], (424242, signal.SIGTERM))
+                self.assertEqual(len(sigs), 2)
+
+                # Direct _waitpid_reap test when child returns (0, 0) with timeout=1.0 -> exits cleanly before kill.
+                sigs_reap = []
+                reap_seq = [(0, 0), (424242, 0)]
+                with mock.patch.object(os, "waitpid", side_effect=lambda p, o: reap_seq.pop(0)), \
+                     mock.patch.object(cd, "_killpg_safe", side_effect=lambda pg, s: sigs_reap.append((pg, s)) or True):
+                    self.assertTrue(cd._waitpid_reap(MockChild(), timeout=1.0))
+                self.assertEqual(sigs_reap, [])
+
+                # 2. Lost waitid status returns SUPERVISION_ERROR_SENTINEL with ZERO killpg calls (R2-B2-F07).
+                if real_hasattr(os, "waitid"):
+                    sigs_lost = []
+                    with mock.patch.object(cd.subprocess, "Popen", return_value=MockChild()), \
+                         mock.patch.object(os, "waitid", side_effect=ChildProcessError), \
+                         mock.patch.object(cd, "_killpg_safe", side_effect=lambda pg, s: sigs_lost.append((pg, s)) or True):
+                        rc_lost = cd._supervise_attempt(["true"], io.BytesIO(), 1, 2, "m", None, 30.0, 600.0, wake_r, lambda: None)
+                    self.assertEqual(rc_lost, cd.SUPERVISION_ERROR_SENTINEL)
+                    self.assertEqual(sigs_lost, [])
+
+                    # 3. Interrupted waitid retries and succeeds (R2-B2-F08).
+                    wid_calls = [0]
+                    def fake_wid_eintr(_idtype, pid, _opts):
+                        wid_calls[0] += 1
+                        if wid_calls[0] == 1:
+                            raise InterruptedError
+                        return type("SI", (), {"si_pid": pid})()
+                    with mock.patch.object(cd.subprocess, "Popen", return_value=MockChild()), \
+                         mock.patch.object(os, "waitid", side_effect=fake_wid_eintr), \
+                         mock.patch.object(os, "waitpid", return_value=(424242, 0)), \
+                         mock.patch.object(cd, "_killpg_safe", return_value=False):
+                        rc_eintr = cd._supervise_attempt(["true"], io.BytesIO(), 1, 2, "m", None, 30.0, 600.0, wake_r, lambda: None)
+                    self.assertEqual(rc_eintr, 0)
+                    self.assertGreaterEqual(wid_calls[0], 2)
+
+                    # 4. Timeout with failed reap returns SUPERVISION_ERROR_SENTINEL, aborting _run_chain fallback (R2-B2-F08).
+                    calls = []
+                    msgs = []
+                    with mock.patch.object(cd.subprocess, "Popen", return_value=MockChild()), \
+                         mock.patch.object(cd, "_child_exited_nowait", return_value="running"), \
+                         mock.patch.object(cd, "_reap_process_group", return_value=False), \
+                         mock.patch.object(cd, "_write_stderr", lambda m, **kw: msgs.append(m)):
+                        rc_to = cd._supervise_attempt(["true"], io.BytesIO(), 1, 2, "m", None, 30.0, 0.05, wake_r, lambda: None)
+                    self.assertEqual(rc_to, cd.SUPERVISION_ERROR_SENTINEL)
+                    with mock.patch.object(cd, "resolve_cli_bin", return_value=("/bin/true", 0)), \
+                         mock.patch.object(cd, "verify_pin", return_value=True), \
+                         mock.patch.object(cd, "_snapshot_workspace", return_value=("git", {"toplevel": "t", "head": "h", "head_ref": "r", "status": "s", "diff": "d", "staged": "st", "index_stage": "is", "tracked_modes": "tm", "untracked": ()})), \
+                         mock.patch.object(cd, "_supervise_attempt", side_effect=lambda *a: (calls.append(a[2]), cd.SUPERVISION_ERROR_SENTINEL)[1]), \
+                         mock.patch.object(cd, "_write_stderr", lambda m, **kw: msgs.append(m)):
+                        rc_chain = cd._run_chain(self.tmpd, "full", [("agy", "m1"), ("codex", "m2")], "hi")
+                    self.assertEqual(rc_chain, 1)
+                    self.assertEqual(calls, [1])
+                    self.assertTrue(any("supervision failure" in m for m in msgs), f"msgs={msgs!r}")
+            finally:
+                os.close(wake_r)
+                os.close(wake_w)
+
+    def test_snapshot_detects_conflict_stage_and_malformed_index(self):
+        # R2-B2-F09: unmerged conflict stage or malformed ls-files -s -z record returns unsafe.
+        orig_run = cd._run_git_bytes
+        def fake_conflict(git_bin, args, cwd, env, timeout=cd.GIT_SNAPSHOT_TIMEOUT_SEC):
+            if args == ["ls-files", "-s", "-z"]:
+                return 0, b"100644 " + (b"a" * 40) + b" 1\ta.txt\x00"
+            if args == ["rev-parse", "--show-toplevel"]:
+                return 0, b"/repo\n"
+            if args == ["rev-parse", "--verify", "-q", "HEAD"]:
+                return 0, (b"b" * 40) + b"\n"
+            if args == ["symbolic-ref", "-q", "HEAD"]:
+                return 0, b"refs/heads/main\n"
+            return orig_run(git_bin, args, cwd, env, timeout=timeout)
+        with mock.patch.object(cd, "_run_git_bytes", side_effect=fake_conflict):
+            snap = cd._snapshot_workspace("/repo")
+        self.assertEqual(snap, ("unsafe", "unmerged-index"))
+
+        def fake_malformed(git_bin, args, cwd, env, timeout=cd.GIT_SNAPSHOT_TIMEOUT_SEC):
+            if args == ["ls-files", "-s", "-z"]:
+                return 0, b"badrecord\x00"
+            return fake_conflict(git_bin, args, cwd, env, timeout=timeout)
+        with mock.patch.object(cd, "_run_git_bytes", side_effect=fake_malformed):
+            snap2 = cd._snapshot_workspace("/repo")
+        self.assertEqual(snap2, ("unsafe", "index-record-malformed"))
+
+    def test_snapshot_detects_tracked_file_permission_change(self):
+        # B3-H3: permission-only chmod on a tracked file must invalidate snapshot equality.
+        repo = os.path.join(self.tmpd, "tracked-chmod-repo")
+        os.makedirs(repo)
+        env = {"PATH": os.environ["PATH"], "HOME": self.tmpd, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        subprocess.run(["git", "init", "-q", repo], env=env, check=True)
+        subprocess.run(["git", "-C", repo, "config", "user.name", "t"], env=env, check=True)
+        subprocess.run(["git", "-C", repo, "config", "user.email", "t@example.test"], env=env, check=True)
+        f = os.path.join(repo, "cfg.txt")
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        os.chmod(f, 0o600)
+        subprocess.run(["git", "-C", repo, "add", "cfg.txt"], env=env, check=True)
+        subprocess.run(["git", "-C", repo, "commit", "-qm", "init"], env=env, check=True)
+        s1 = cd._snapshot_workspace(repo)
+        os.chmod(f, 0o644)
+        s2 = cd._snapshot_workspace(repo)
+        self.assertIn("tracked_modes", cd._snapshot_changes(s1, s2))
 
     def test_redact_secrets_linear_time(self):
-        # Ensure single combined trigger regex scales linearly on repeated assignments and long tokens.
+        # Ensure combined trigger + URL userinfo redaction scale linearly on repeated/long inputs.
         s500 = "token=x " * 500
         s2000 = "token=x " * 2000
         t0 = time.monotonic()
@@ -902,6 +1115,22 @@ class CliDispatchUnitTests(unittest.TestCase):
         self.assertEqual(cd._redact_secrets(long_basic), "basic [REDACTED]")
         dt_basic = time.monotonic() - t0
         self.assertLess(dt_basic, 0.1, f"long basic took {dt_basic:.4f}s")
+
+        # B2-M1 / R2-B3-F12: guard against quadratic URL regex backtracking across alpha, '://', and 'a://'.
+        for label, unit in (("alpha", b"A"), ("sep", b"://"), ("scheme_sep", b"a://")):
+            buf16 = (unit * (16384 // len(unit)))[:16384]
+            buf64 = (unit * (65536 // len(unit)))[:65536]
+            t0 = time.monotonic()
+            r16 = cd._tail_summary_fd(io.BytesIO(buf16))
+            dt16 = time.monotonic() - t0
+            t0 = time.monotonic()
+            r64 = cd._tail_summary_fd(io.BytesIO(buf64))
+            dt64 = time.monotonic() - t0
+            expected_prefix = (unit * (200 // len(unit) + 1)).decode("ascii")[:197] + "..."
+            self.assertEqual(r16, expected_prefix, label)
+            self.assertEqual(r64, expected_prefix, label)
+            self.assertLess(dt64, 0.2, f"64 KiB {label} line took {dt64:.4f}s")
+            self.assertLess(dt64, max(dt16 * 12.0, 0.05), f"non-linear {label} scaling: dt16={dt16:.4f}s dt64={dt64:.4f}s")
 
     # --- validate_prompt ---------------------------------------------------
 

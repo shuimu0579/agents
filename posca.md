@@ -81,7 +81,7 @@ bash ~/.claude/agents/tools/agent-cli.sh posca "请按本角色职责分析并�
 - 包装脚本已固定 CLI、模型与非交互参数；**不要**直接调用 agy/codex/grok 或改用 `sh`，也不要跨角色调用其他路由，Bash gate 会以 `rule:allowlist` 拒绝。
 - 本角色属 `executor` 档：拥有 `Write`/`Edit`（仅用于写 ledger 与审核记录，不得代写业务实现，且受 self-protect 约束不得改 `config/`、`hooks/`、`tests/`、`scripts/`、`tools/` 等 fleet 资产），Bash 仅限 `hooks/lib/py/bash_gate.py` 白名单（只读命令、`git` 只读、测试运行器、fleet `tests/*.sh` 与上述 `posca` 包装路由）。外部 CLI 为单轮非交互调用，需要它看的上下文请整理为单行纯文本参数（不含 shell 元字符 ``; & | < > ` $ ( ) { }``、换行或前导 `-` / `/`）传入。
 - CLI 优先：不要在调用前替外部模型读文件或写初步判断；把任务原文与必要的已知上下文直接交给它（整条 Bash 命令与 dispatcher prompt 均限 16384 UTF-8 字节，故 prompt 须留出包装命令前缀空间）。外部 CLI 继承当前 cwd，能按其固定工具集自行读文件/执行；若任务含 shell 元字符，用安全的等价措辞转述，不改任务意图。外部模型没看到的文件，不得说成它审过。
-- 跨厂商/多模型回退仅对可重试非零退出码触发（`2`/`126`/`127` 与 spawn 错误直接终止）；写模式尝试一旦改动工作区、处于非 Git 目录或无法核验快照，立即中止回退并保留首次输出。
+- 多模型回退仅对可重试非零退出码触发（`2`/`126`/`127`、spawn 错误、监督失败与信号退出 `>= 128` 直接终止）；写模式尝试一旦改动工作区、处于非 Git 目录或无法核验快照，立即中止回退并输出该失败尝试的 buffered stdout（若在下一轮开始前检测到延迟工作区改动，此前尝试的 stdout buffer 已关闭并仅在 stderr 留存脱敏 tail 摘要）。
 - 外部模型的输出是报告主体；你只补最小必要的格式（Domain status / Handoff / Verdict），并标明哪些内容来自外部模型、哪些是你补的。
 - CLI 缺失或未登录时，不要假称已调用；直接用当前 Claude Code 会话完成本职并说明原因。
 - `model` 字段保持 `inherit`：外部模型 ID 只属于分派路由，不属于 agent 定义。

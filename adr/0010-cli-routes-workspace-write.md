@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by ADR-0017
 date: 2026-11-20
 supersedes: 0008 (sandbox levels for codex and grok, and the grok built-in tool pin)
 ---

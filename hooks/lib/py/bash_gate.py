@@ -37,10 +37,73 @@ PRUNED_SCAN_DIRS = frozenset({".git", ".tokenize", ".cc-suite", ".claude"})
 ROOT_EXEMPT_MD = frozenset({"agents.md", "claude.md"})
 
 PYTEST_BUNDLED_RE = re.compile(r"^-[qvxsl]*[co]")
-MAKE_BUNDLED_RE = re.compile(r"^-[^-]*[fCIE]")
-REBASE_BUNDLED_RE = re.compile(r"^-[^-]*x")
-CLONE_BUNDLED_RE = re.compile(r"^-[^-]*u")
-PUSH_BUNDLED_RE = re.compile(r"^-[^-]*[fd]")
+_CARGO_SHORT_VAL_OPTS = frozenset({"p", "F", "j"})
+GIT_BUILTIN_STRATEGIES = frozenset({"ort", "recursive", "resolve", "octopus", "ours", "subtree"})
+GIT_PULL_ALLOWED_REBASE_VALS = frozenset({"false", "true", "merges"})
+GIT_UNTRACKED_MODES = frozenset({"no", "normal", "all"})
+# Subcommand-specific Git short/long option arity (R2-B1-F01, R2-B1-F02, R2-B1-F10).
+_GIT_SHORT_VAL_OPTS = {
+    "commit": frozenset({"m", "F", "t"}),
+    "merge": frozenset({"m", "F", "s", "X"}),
+    "rebase": frozenset({"s", "X", "x"}),
+    "pull": frozenset({"s", "X", "o"}),
+    "clone": frozenset({"o", "b", "u", "j"}),
+    "push": frozenset({"o"}),
+    "cherry-pick": frozenset({"m", "X"}),
+    "revert": frozenset({"m", "X"}),
+    "checkout": frozenset({"b", "B"}),
+    "switch": frozenset(),
+    "branch": frozenset({"u"}),
+    "tag": frozenset({"m", "F", "u"}),
+    "stash": frozenset({"m"}),
+    "fetch": frozenset({"o", "j"}),
+    "restore": frozenset({"s"}),
+    "clean": frozenset({"e"}),
+    "init": frozenset({"b"}),
+    "log": frozenset({"n", "L", "S", "G", "I", "l", "O"}),
+    "diff": frozenset({"S", "G", "L", "I", "l", "O"}),
+    "show": frozenset({"S", "G", "L", "I", "l", "O"}),
+}
+_GIT_SHORT_OPTARG_OPTS = {
+    "commit": frozenset({"u", "S", "U"}),
+    "status": frozenset({"u", "M"}),
+    "diff": frozenset({"U", "M", "B", "X"}),
+    "log": frozenset({"U", "M", "B", "X"}),
+    "show": frozenset({"U", "M", "B", "X"}),
+    "pull": frozenset({"r", "S", "j"}),
+    "rebase": frozenset({"r", "S"}),
+    "merge": frozenset({"S"}),
+    "cherry-pick": frozenset({"S"}),
+    "revert": frozenset({"S"}),
+    "tag": frozenset({"n"}),
+    "checkout": frozenset({"U", "t"}),
+    "restore": frozenset({"U"}),
+    "switch": frozenset({"t"}),
+    "branch": frozenset({"t"}),
+}
+_GIT_SHORT_DENIED_GLOBAL = frozenset({"c", "C"})
+_GIT_SHORT_DENIED_OPTS = {
+    "rebase": frozenset({"i", "x"}),
+    "clone": frozenset({"u", "c"}),
+    "push": frozenset({"f", "d"}),
+    "commit": frozenset({"n"}),
+}
+
+
+def _git_long_specs(none=(), opt_eq=(), eq_only=(), req=(), include_common=True):
+    spec = {}
+    if include_common:
+        spec["--quiet"] = "none"
+        spec["--verbose"] = "none"
+    for opt in none:
+        spec[opt] = "none"
+    for opt in opt_eq:
+        spec[opt] = "opt_eq"
+    for opt in eq_only:
+        spec[opt] = "eq_only"
+    for opt in req:
+        spec[opt] = "req"
+    return spec
 _FILE_ALLOWED_OPTS = frozenset({
     "-b", "--brief", "-i", "--mime", "--mime-type", "--mime-encoding",
     "-L", "--dereference", "-h", "--no-dereference", "-z", "--uncompress",
@@ -61,13 +124,19 @@ _MAKE_NOARG_OPTS = frozenset({
 })
 _MAKE_JOBS_INLINE_RE = re.compile(r"^(?:-j|--jobs=)[1-9][0-9]*$")
 _MAKE_POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
-_GO_DENIED_OPTS = frozenset({
-    "toolexec", "exec", "overlay", "C", "modfile",
-    "o", "c",
-    "coverprofile", "cpuprofile", "memprofile", "blockprofile",
-    "mutexprofile", "trace", "outputdir",
+# Split build flags (no `test.` prefix in Go) from test flags (optional `test.` prefix) (B1-H6, B1-M3).
+_GO_BUILD_NOARG_OPTS = frozenset({"a", "n", "x", "race", "json", "cover"})
+_GO_BUILD_VAL_OPTS = frozenset({"tags", "p", "covermode", "coverpkg", "vet", "mod"})
+_GO_TEST_NOARG_OPTS = frozenset({"v", "short", "failfast", "benchmem", "fullpath"})
+_GO_TEST_VAL_OPTS = frozenset({
+    "run", "skip", "count", "timeout", "bench", "benchtime",
+    "parallel", "cpu", "list",
 })
-_GO_ALLOWED_OC_OPTS = frozenset({"count", "cover", "covermode", "coverpkg", "cpu"})
+_GO_SHUFFLE_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+_PYTEST_COV_REPORT_TYPES = frozenset({"term", "term-missing", "annotate", "html", "xml", "json", "lcov"})
+_PYTEST_TERM_MODS = frozenset({"skip-covered", "skip-empty"})
 MAX_FRONTMATTER_BYTES = 256 * 1024
 UNITTEST_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 
@@ -80,159 +149,214 @@ GIT_WRITE_SUBS = frozenset({
     "rm", "mv", "cherry-pick", "revert", "remote", "reflog", "gc", "prune",
     "init", "clone",
 })
-GIT_WRITE_DENIED_SUBS = frozenset({
-    "config", "help", "daemon", "credential", "difftool", "mergetool",
-    "filter-branch", "filter-repo", "bisect", "instaweb", "pager",
-    "web--browse", "send-email", "request-pull", "shell", "http-backend",
-})
 
-# Positive full-spelling long-option allowlist per git subcommand (H07).
-# Prevents git's unique-prefix long-option abbreviation from bypassing deny lists.
-_GIT_COMMON_LONG = frozenset({"--quiet", "--verbose"})
-GIT_ALLOWED_LONG_OPTS = {
-    "status": _GIT_COMMON_LONG | {
-        "--short", "--branch", "--porcelain", "--long", "--ignored",
-        "--untracked-files", "--ahead-behind", "--no-ahead-behind",
-        "--renames", "--no-renames", "--find-renames", "--column", "--no-column",
-    },
-    "diff": _GIT_COMMON_LONG | {
-        "--cached", "--staged", "--stat", "--shortstat", "--numstat", "--summary",
-        "--name-only", "--name-status", "--color", "--no-color", "--patch",
-        "--no-patch", "--unified", "--ignore-all-space", "--ignore-space-change",
-        "--ignore-blank-lines", "--check", "--binary", "--abbrev", "--relative",
-        "--diff-filter", "--find-renames", "--find-copies", "--exit-code",
-        "--word-diff", "--compact-summary", "--no-ext-diff", "--no-textconv",
-    },
-    "log": _GIT_COMMON_LONG | {
-        "--oneline", "--stat", "--shortstat", "--numstat", "--name-only",
-        "--name-status", "--graph", "--decorate", "--no-decorate", "--all",
-        "--branches", "--tags", "--remotes", "--max-count", "--skip",
-        "--since", "--after", "--until", "--before", "--author", "--committer",
-        "--grep", "--invert-grep", "--regexp-ignore-case", "--fixed-strings",
-        "--format", "--pretty", "--abbrev-commit", "--no-abbrev-commit",
-        "--first-parent", "--merges", "--no-merges", "--reverse", "--patch",
-        "--no-patch", "--follow", "--color", "--no-color", "--date",
-        "--decorate-refs", "--no-ext-diff", "--no-textconv",
-    },
-    "show": _GIT_COMMON_LONG | {
-        "--stat", "--shortstat", "--numstat", "--name-only", "--name-status",
-        "--oneline", "--format", "--pretty", "--color", "--no-color",
-        "--patch", "--no-patch", "--abbrev-commit", "--no-abbrev-commit",
-        "--summary", "--unified", "--no-ext-diff", "--no-textconv",
-    },
-    "rev-parse": frozenset({
-        "--short", "--abbrev-ref", "--symbolic", "--symbolic-full-name",
-        "--show-toplevel", "--show-prefix", "--show-cdup", "--is-inside-work-tree",
-        "--is-inside-git-dir", "--is-bare-repository", "--verify", "--quiet",
-        "--git-dir", "--git-common-dir", "--absolute-git-dir",
-    }) - {"--git-dir"},
-    "add": _GIT_COMMON_LONG | {
-        "--all", "--update", "--dry-run", "--patch", "--force", "--intent-to-add",
-        "--ignore-errors", "--ignore-missing", "--renormalize", "--no-all",
-    },
-    "commit": _GIT_COMMON_LONG | {
-        "--all", "--message", "--amend", "--no-edit", "--allow-empty",
-        "--allow-empty-message", "--dry-run", "--short", "--branch",
-        "--porcelain", "--long", "--signoff", "--no-verify", "--reuse-message",
-        "--reedit-message", "--fixup", "--squash", "--reset-author",
-        "--author", "--date", "--status", "--no-status", "--only", "--include",
-    },
-    "branch": _GIT_COMMON_LONG | {
-        "--all", "--remotes", "--list", "--show-current", "--create-reflog",
-        "--track", "--no-track", "--set-upstream-to", "--unset-upstream",
-        "--merged", "--no-merged", "--contains", "--no-contains", "--points-at",
-        "--sort", "--format", "--color", "--no-color", "--copy", "--move",
-        "--delete", "--force",
-    },
-    "checkout": _GIT_COMMON_LONG | {
-        "--track", "--no-track", "--detach", "--force", "--ours", "--theirs",
-        "--merge", "--conflict", "--orphan", "--patch", "--guess", "--no-guess",
-        "--ignore-other-worktrees",
-    },
-    "switch": _GIT_COMMON_LONG | {
-        "--create", "--force-create", "--detach", "--guess", "--no-guess",
-        "--force", "--discard-changes", "--merge", "--conflict", "--track",
-        "--no-track", "--orphan", "--ignore-other-worktrees",
-    },
-    "merge": _GIT_COMMON_LONG | {
-        "--no-ff", "--ff", "--ff-only", "--squash", "--commit", "--no-commit",
-        "--edit", "--no-edit", "--message", "--abort", "--continue", "--quit",
-        "--strategy", "--strategy-option", "--allow-unrelated-histories",
-        "--log", "--no-log", "--stat", "--no-stat", "--verify", "--no-verify",
-    },
-    "rebase": _GIT_COMMON_LONG | {
-        "--abort", "--continue", "--skip", "--quit", "--onto", "--autostash",
-        "--no-autostash", "--autosquash", "--no-autosquash", "--committer-date-is-author-date",
-        "--ignore-date", "--keep-empty", "--no-keep-empty", "--reapply-cherry-picks",
-        "--stat", "--no-stat", "--strategy", "--strategy-option", "--rebase-merges",
-        "--update-refs",
-    },
-    "stash": _GIT_COMMON_LONG | {
-        "--include-untracked", "--all", "--keep-index", "--no-keep-index",
-        "--staged", "--message", "--patch", "--index",
-    },
-    "pull": _GIT_COMMON_LONG | {
-        "--rebase", "--no-rebase", "--ff", "--ff-only", "--no-ff", "--squash",
-        "--commit", "--no-commit", "--edit", "--no-edit", "--autostash",
-        "--no-autostash", "--tags", "--no-tags", "--prune", "--all", "--stat",
-        "--no-stat", "--depth", "--strategy", "--strategy-option", "--verify",
-        "--no-verify", "--allow-unrelated-histories",
-    },
-    "fetch": _GIT_COMMON_LONG | {
-        "--all", "--append", "--dry-run", "--tags", "--no-tags", "--prune",
-        "--prune-tags", "--depth", "--deepen", "--unshallow", "--jobs",
-        "--prefetch", "--force", "--keep", "--multiple", "--set-upstream",
-        "--refetch",
-    },
-    "push": _GIT_COMMON_LONG | {
-        "--all", "--tags", "--follow-tags", "--no-tags", "--set-upstream",
-        "--dry-run", "--porcelain", "--atomic", "--force-with-lease",
-        "--force-if-includes", "--no-verify", "--signed", "--no-signed",
-    },
-    "tag": _GIT_COMMON_LONG | {
-        "--annotate", "--sign", "--message", "--list", "--verify", "--sort",
-        "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
-        "--format", "--color", "--no-color", "--force", "--delete",
-    },
-    "restore": _GIT_COMMON_LONG | {
-        "--staged", "--worktree", "--source", "--ours", "--theirs", "--merge",
-        "--conflict", "--patch", "--overlay", "--no-overlay",
-    },
-    "reset": _GIT_COMMON_LONG | {
-        "--soft", "--mixed", "--hard", "--merge", "--keep", "--patch",
-    },
-    "clean": _GIT_COMMON_LONG | {
-        "--dry-run", "--force", "--exclude", "--interactive",
-    },
-    "rm": _GIT_COMMON_LONG | {
-        "--cached", "--dry-run", "--force", "--ignore-unmatch",
-    },
-    "mv": _GIT_COMMON_LONG | {
-        "--dry-run", "--force",
-    },
-    "cherry-pick": _GIT_COMMON_LONG | {
-        "--abort", "--continue", "--skip", "--quit", "--no-commit", "--edit",
-        "--signoff", "--mainline", "--ff", "--allow-empty", "--strategy",
-        "--strategy-option", "--record-origin",
-    },
-    "revert": _GIT_COMMON_LONG | {
-        "--abort", "--continue", "--skip", "--quit", "--no-commit", "--edit",
-        "--no-edit", "--signoff", "--mainline", "--strategy", "--strategy-option",
-    },
-    "remote": _GIT_COMMON_LONG | {
-        "--tags", "--no-tags", "--mirror", "--prune", "--dry-run",
-    } - {"--mirror"},
-    "reflog": _GIT_COMMON_LONG | {"--all", "--expire", "--stale-fix", "--dry-run"},
-    "gc": _GIT_COMMON_LONG | {"--aggressive", "--auto", "--prune", "--keep-largest-pack"},
-    "prune": _GIT_COMMON_LONG | {"--dry-run", "--expire"},
-    "init": _GIT_COMMON_LONG | {"--bare", "--initial-branch", "--shared"},
-    "clone": _GIT_COMMON_LONG | {
-        "--bare", "--mirror", "--branch", "--depth", "--single-branch",
-        "--no-single-branch", "--shallow-submodules", "--no-tags",
-        "--origin", "--dissociate", "--recursive", "--recurse-submodules",
-        "--filter", "--sparse",
-    },
+# Single source of truth for per-subcommand Git long options and arities (H07, R2-B1-F01/F02).
+# Prevents git's unique-prefix long-option abbreviation and wrong option arity from bypassing deny lists.
+# Arity kinds:
+#   "none"    switch/action; rejects '=val' and never consumes the next token.
+#   "opt_eq"  optional attached '=val'; never consumes the next token.
+#   "eq_only" requires '=val'; never consumes the next token.
+#   "req"     requires '=val' or the next token.
+GIT_LONG_OPT_SPECS = {
+    "status": _git_long_specs(
+        none=(
+            "--short", "--branch", "--long", "--ahead-behind", "--no-ahead-behind",
+            "--renames", "--no-renames", "--no-column",
+        ),
+        opt_eq=("--porcelain", "--ignored", "--untracked-files", "--find-renames", "--column"),
+    ),
+    "diff": _git_long_specs(
+        none=(
+            "--cached", "--staged", "--shortstat", "--numstat", "--summary",
+            "--name-only", "--name-status", "--no-color", "--patch", "--no-patch",
+            "--ignore-all-space", "--ignore-space-change", "--ignore-blank-lines",
+            "--check", "--binary", "--exit-code", "--compact-summary",
+            "--no-ext-diff", "--no-textconv",
+        ),
+        opt_eq=(
+            "--stat", "--color", "--unified", "--abbrev", "--relative",
+            "--find-renames", "--find-copies", "--word-diff",
+        ),
+        req=("--diff-filter",),
+    ),
+    "log": _git_long_specs(
+        none=(
+            "--oneline", "--shortstat", "--numstat", "--name-only", "--name-status",
+            "--graph", "--no-decorate", "--all", "--branches", "--tags", "--remotes",
+            "--invert-grep", "--regexp-ignore-case", "--fixed-strings",
+            "--abbrev-commit", "--no-abbrev-commit", "--first-parent", "--merges",
+            "--no-merges", "--reverse", "--patch", "--no-patch", "--follow",
+            "--no-color", "--no-ext-diff", "--no-textconv",
+        ),
+        opt_eq=("--stat", "--decorate", "--pretty", "--color"),
+        eq_only=("--format",),
+        req=(
+            "--max-count", "--skip", "--since", "--after", "--until", "--before",
+            "--author", "--committer", "--grep", "--date", "--decorate-refs",
+        ),
+    ),
+    "show": _git_long_specs(
+        none=(
+            "--shortstat", "--numstat", "--name-only", "--name-status", "--oneline",
+            "--no-color", "--patch", "--no-patch", "--abbrev-commit",
+            "--no-abbrev-commit", "--summary", "--no-ext-diff", "--no-textconv",
+        ),
+        opt_eq=("--stat", "--pretty", "--color", "--unified"),
+        eq_only=("--format",),
+    ),
+    "rev-parse": _git_long_specs(
+        none=(
+            "--symbolic", "--symbolic-full-name", "--show-toplevel", "--show-prefix",
+            "--show-cdup", "--is-inside-work-tree", "--is-inside-git-dir",
+            "--is-bare-repository", "--verify", "--quiet", "--git-common-dir",
+            "--absolute-git-dir",
+        ),
+        opt_eq=("--short", "--abbrev-ref"),
+        include_common=False,
+    ),
+    "add": _git_long_specs(
+        none=(
+            "--all", "--update", "--dry-run", "--patch", "--force",
+            "--intent-to-add", "--ignore-errors", "--ignore-missing",
+            "--renormalize", "--no-all",
+        ),
+    ),
+    "commit": _git_long_specs(
+        none=(
+            "--all", "--amend", "--no-edit", "--allow-empty", "--allow-empty-message",
+            "--dry-run", "--short", "--branch", "--porcelain", "--long", "--signoff",
+            "--reset-author", "--status", "--no-status", "--only", "--include",
+        ),
+        req=(
+            "--message", "--reuse-message", "--reedit-message", "--fixup",
+            "--squash", "--author", "--date",
+        ),
+    ),
+    "branch": _git_long_specs(
+        none=(
+            "--all", "--remotes", "--list", "--show-current", "--create-reflog",
+            "--no-track", "--unset-upstream", "--no-color", "--copy", "--move",
+            "--delete", "--force",
+        ),
+        opt_eq=("--track", "--color", "--merged", "--no-merged", "--contains", "--no-contains"),
+        req=("--set-upstream-to", "--sort", "--format", "--points-at"),
+    ),
+    "checkout": _git_long_specs(
+        none=(
+            "--no-track", "--detach", "--force", "--ours", "--theirs", "--merge",
+            "--patch", "--guess", "--no-guess", "--ignore-other-worktrees",
+        ),
+        opt_eq=("--track",),
+        req=("--conflict", "--orphan"),
+    ),
+    "switch": _git_long_specs(
+        none=(
+            "--detach", "--guess", "--no-guess", "--force", "--discard-changes",
+            "--merge", "--no-track", "--ignore-other-worktrees",
+        ),
+        opt_eq=("--track",),
+        req=("--create", "--force-create", "--conflict", "--orphan"),
+    ),
+    "merge": _git_long_specs(
+        none=(
+            "--no-ff", "--ff", "--ff-only", "--squash", "--commit", "--no-commit",
+            "--edit", "--no-edit", "--abort", "--continue", "--quit",
+            "--allow-unrelated-histories", "--no-log", "--stat", "--no-stat", "--verify",
+        ),
+        opt_eq=("--log",),
+        req=("--message", "--strategy", "--strategy-option"),
+    ),
+    "rebase": _git_long_specs(
+        none=(
+            "--abort", "--continue", "--skip", "--quit", "--autostash",
+            "--no-autostash", "--autosquash", "--no-autosquash",
+            "--committer-date-is-author-date", "--ignore-date", "--keep-empty",
+            "--no-keep-empty", "--reapply-cherry-picks", "--stat", "--no-stat",
+            "--update-refs",
+        ),
+        opt_eq=("--rebase-merges",),
+        req=("--onto", "--strategy", "--strategy-option"),
+    ),
+    "stash": _git_long_specs(
+        none=(
+            "--include-untracked", "--all", "--keep-index", "--no-keep-index",
+            "--staged", "--patch", "--index",
+        ),
+        req=("--message",),
+    ),
+    "pull": _git_long_specs(
+        none=(
+            "--no-rebase", "--ff", "--ff-only", "--no-ff", "--squash", "--commit",
+            "--no-commit", "--edit", "--no-edit", "--autostash", "--no-autostash",
+            "--tags", "--no-tags", "--prune", "--all", "--stat", "--no-stat",
+            "--verify", "--allow-unrelated-histories",
+        ),
+        opt_eq=("--rebase",),
+        req=("--depth", "--strategy", "--strategy-option"),
+    ),
+    "fetch": _git_long_specs(
+        none=(
+            "--all", "--append", "--dry-run", "--tags", "--no-tags", "--prune",
+            "--prune-tags", "--unshallow", "--prefetch", "--force", "--keep",
+            "--multiple", "--set-upstream", "--refetch",
+        ),
+        req=("--depth", "--deepen", "--jobs"),
+    ),
+    "push": _git_long_specs(
+        none=(
+            "--all", "--tags", "--follow-tags", "--no-tags", "--set-upstream",
+            "--dry-run", "--porcelain", "--atomic", "--force-if-includes", "--no-signed",
+        ),
+        opt_eq=("--force-with-lease", "--signed"),
+    ),
+    "tag": _git_long_specs(
+        none=(
+            "--annotate", "--sign", "--list", "--verify", "--no-color",
+            "--force", "--delete",
+        ),
+        opt_eq=("--color", "--merged", "--no-merged", "--contains", "--no-contains", "--points-at"),
+        req=("--message", "--sort", "--format"),
+    ),
+    "restore": _git_long_specs(
+        none=(
+            "--staged", "--worktree", "--ours", "--theirs", "--merge", "--patch",
+            "--overlay", "--no-overlay",
+        ),
+        req=("--source", "--conflict"),
+    ),
+    "reset": _git_long_specs(none=("--soft", "--mixed", "--hard", "--merge", "--keep", "--patch")),
+    "clean": _git_long_specs(none=("--dry-run", "--force", "--interactive"), req=("--exclude",)),
+    "rm": _git_long_specs(none=("--cached", "--dry-run", "--force", "--ignore-unmatch")),
+    "mv": _git_long_specs(none=("--dry-run", "--force")),
+    "cherry-pick": _git_long_specs(
+        none=(
+            "--abort", "--continue", "--skip", "--quit", "--no-commit", "--edit",
+            "--signoff", "--ff", "--allow-empty", "--record-origin",
+        ),
+        req=("--mainline", "--strategy", "--strategy-option"),
+    ),
+    "revert": _git_long_specs(
+        none=(
+            "--abort", "--continue", "--skip", "--quit", "--no-commit", "--edit",
+            "--no-edit", "--signoff",
+        ),
+        req=("--mainline", "--strategy", "--strategy-option"),
+    ),
+    "remote": _git_long_specs(none=("--tags", "--no-tags", "--prune", "--dry-run")),
+    "reflog": _git_long_specs(none=("--all", "--stale-fix", "--dry-run"), req=("--expire",)),
+    "gc": _git_long_specs(none=("--aggressive", "--auto", "--keep-largest-pack"), opt_eq=("--prune",)),
+    "prune": _git_long_specs(none=("--dry-run",), req=("--expire",)),
+    "init": _git_long_specs(none=("--bare",), opt_eq=("--shared",), req=("--initial-branch",)),
+    "clone": _git_long_specs(
+        none=(
+            "--bare", "--mirror", "--single-branch", "--no-single-branch",
+            "--shallow-submodules", "--no-tags", "--dissociate", "--sparse",
+        ),
+        opt_eq=("--recursive", "--recurse-submodules"),
+        req=("--branch", "--depth", "--origin", "--filter"),
+    ),
 }
+GIT_ALLOWED_LONG_OPTS = {sub: frozenset(specs.keys()) for sub, specs in GIT_LONG_OPT_SPECS.items()}
 
 MAKE_TARGETS = frozenset({"test", "tests", "check", "lint", "build"})
 PKG_RUNNERS = frozenset({"npm", "pnpm", "yarn", "bun"})
@@ -627,92 +751,265 @@ def _git_option_denied(arg):
     return False
 
 
-def _git_long_opt_allowed(sub, arg):
-    opt = arg.split("=", 1)[0]
-    allowed = GIT_ALLOWED_LONG_OPTS.get(sub, frozenset())
-    return opt in allowed
-
-
 def _git_write_arg_denied(sub, arg):
     for exact in ("--exec", "--upload-pack", "--receive-pack", "--tree-filter", "--index-filter"):
         if arg == exact or arg.startswith(exact + "="):
             return True
-    if sub == "rebase":
-        if arg == "-x" or arg.startswith("-x") or REBASE_BUNDLED_RE.match(arg):
-            return True
-    if sub == "clone":
-        if arg == "-u" or arg.startswith("-u") or CLONE_BUNDLED_RE.match(arg):
-            return True
     if sub == "push":
-        if arg in ("--force", "--mirror", "--delete", "--prune", "-f", "-d"):
-            return True
-        if arg.startswith(("-f", "-d", "--delete=", "+", ":")):
-            return True
-        if PUSH_BUNDLED_RE.match(arg):
+        if arg in ("--force", "--mirror", "--delete", "--prune") or arg.startswith("--delete="):
             return True
     return False
 
 
-def _is_git_readonly(argv):
-    if len(argv) < 2 or argv[1] not in GIT_READONLY_SUBS:
-        return False
-    sub = argv[1]
-    opts_done = False
-    for arg in argv[2:]:
-        if not opts_done and arg == "--":
-            opts_done = True
-            continue
-        if not opts_done:
-            if _git_option_denied(arg):
-                return False
-            if arg.startswith("--") and not _git_long_opt_allowed(sub, arg):
-                return False
-    return True
+def _git_consume_short(sub, arg, argv, i, n, check_write_rules=False):
+    """Parse a bundled short-option token with subcommand-specific arity.
+
+    Returns (allowed, next_i). Stops scanning once a value-taking or optional-
+    attached-value option is hit so attached values (e.g. -Xours, -mnice,
+    -btopic, -uno, -U3) are not misread as subsequent flags, and never consumes
+    argv[i] for optional-attached options (R2-B1-F01, R2-B1-F10).
+    """
+    val_opts = _GIT_SHORT_VAL_OPTS.get(sub, frozenset())
+    optarg_opts = _GIT_SHORT_OPTARG_OPTS.get(sub, frozenset())
+    denied_opts = _GIT_SHORT_DENIED_GLOBAL | (
+        _GIT_SHORT_DENIED_OPTS.get(sub, frozenset()) if check_write_rules else frozenset()
+    )
+    k = 1
+    length = len(arg)
+    while k < length:
+        ch = arg[k]
+        if ch in denied_opts:
+            return False, i
+        if check_write_rules and sub in ("merge", "rebase", "pull") and ch == "s":
+            tail = arg[k + 1 :]
+            if tail:
+                # Git short-option grammar keeps a leading '=' as part of the value (-s=ort != ort).
+                val = tail
+            else:
+                if i >= n:
+                    return False, i
+                val = argv[i]
+                i += 1
+            if val not in GIT_BUILTIN_STRATEGIES:
+                return False, i
+            return True, i
+        if ch in optarg_opts:
+            tail = arg[k + 1 :]
+            if tail:
+                if sub == "pull" and ch == "r":
+                    # Git rejects -r=merges; keep leading '=' intact.
+                    if tail not in GIT_PULL_ALLOWED_REBASE_VALS:
+                        return False, i
+                elif sub in ("commit", "status") and ch == "u":
+                    if tail not in GIT_UNTRACKED_MODES:
+                        return False, i
+            return True, i
+        if ch in val_opts:
+            if k + 1 < length:
+                return True, i
+            if i >= n:
+                return False, i
+            return True, i + 1
+        k += 1
+    return True, i
 
 
-def _is_git_write(argv):
+def _is_git_cmd(argv, write_allowed=False):
     if len(argv) < 2:
         return False
     sub = argv[1]
-    if sub not in GIT_WRITE_SUBS or sub in GIT_WRITE_DENIED_SUBS:
+    allowed_subs = GIT_WRITE_SUBS if write_allowed else GIT_READONLY_SUBS
+    if sub not in allowed_subs:
         return False
+    specs = GIT_LONG_OPT_SPECS.get(sub, {})
     opts_done = False
-    for arg in argv[2:]:
+    i = 2
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        i += 1
         if not opts_done and arg == "--":
             opts_done = True
             continue
-        if not opts_done:
-            if _git_option_denied(arg):
+        if opts_done:
+            if write_allowed and sub == "push" and arg.startswith(("+", ":")):
                 return False
-            if arg.startswith("--") and not _git_long_opt_allowed(sub, arg):
+            continue
+        if _git_option_denied(arg) or (write_allowed and _git_write_arg_denied(sub, arg)):
+            return False
+        if arg.startswith("--"):
+            opt, has_eq, val = arg.partition("=")
+            arity = specs.get(opt)
+            if arity is None:
                 return False
-        if _git_write_arg_denied(sub, arg):
+            if arity == "none" and has_eq:
+                return False
+            if arity == "eq_only" and not has_eq:
+                return False
+            if write_allowed and sub in ("merge", "rebase", "pull", "cherry-pick", "revert") and opt == "--strategy":
+                if has_eq:
+                    strat = val
+                else:
+                    if i >= n:
+                        return False
+                    strat = argv[i]
+                    i += 1
+                if strat not in GIT_BUILTIN_STRATEGIES:
+                    return False
+                continue
+            if write_allowed and sub == "pull" and opt == "--rebase":
+                if has_eq and val not in GIT_PULL_ALLOWED_REBASE_VALS:
+                    return False
+                continue
+            if arity == "req" and not has_eq:
+                if i >= n:
+                    return False
+                i += 1
+            continue
+        if arg.startswith("-") and arg != "-":
+            ok, i = _git_consume_short(sub, arg, argv, i, n, check_write_rules=write_allowed)
+            if not ok:
+                return False
+            continue
+        if write_allowed and sub == "push" and arg.startswith(("+", ":")):
             return False
     return True
 
 
-def _reject_go_options(args):
-    """Reject execution-override and output/profile-writing flags in `go test` (incl. -test.*)."""
-    for arg in args:
-        if not arg.startswith("-") or arg == "--":
+def _is_git_readonly(argv):
+    return _is_git_cmd(argv, write_allowed=False)
+
+
+def _is_git_write(argv):
+    return _is_git_cmd(argv, write_allowed=True)
+
+
+def _go_shuffle_val_allowed(sval):
+    if sval in ("on", "off"):
+        return True
+    if not _GO_SHUFFLE_INT_RE.match(sval):
+        return False
+    try:
+        parsed = int(sval, 10)
+    except ValueError:
+        return False
+    return _INT64_MIN <= parsed <= _INT64_MAX
+
+
+def _go_options_allowed(args):
+    """Positive allowlist for `go test` options (blocks -ldflags/-gcflags/-exec/-o/etc., B6/B1-H6/B1-M3)."""
+    i = 0
+    n = len(args)
+    while i < n:
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            break
+        if not arg.startswith("-") or arg == "-":
             continue
         stripped = arg[2:] if arg.startswith("--") else arg[1:]
-        name = stripped.split("=", 1)[0]
-        base = name[5:] if name.startswith("test.") else name
-        if base in _GO_DENIED_OPTS:
-            return False
-        if (base.startswith("o") or base.startswith("c")) and base not in _GO_ALLOWED_OC_OPTS:
-            return False
+        name, has_eq, val = stripped.partition("=")
+        is_test_prefixed = name.startswith("test.")
+        base = name[5:] if is_test_prefixed else name
+        if is_test_prefixed:
+            noarg_opts = _GO_TEST_NOARG_OPTS
+            val_opts = _GO_TEST_VAL_OPTS
+        else:
+            noarg_opts = _GO_BUILD_NOARG_OPTS | _GO_TEST_NOARG_OPTS
+            val_opts = _GO_BUILD_VAL_OPTS | _GO_TEST_VAL_OPTS
+        if base == "shuffle":
+            if has_eq:
+                sval = val
+            else:
+                if i >= n:
+                    return False
+                sval = args[i]
+                i += 1
+            if not _go_shuffle_val_allowed(sval):
+                return False
+            continue
+        if has_eq:
+            if base in noarg_opts:
+                if val not in ("true", "false"):
+                    return False
+                continue
+            if base not in val_opts:
+                return False
+            if base == "vet" and val != "off":
+                return False
+            if base == "mod" and val != "readonly":
+                return False
+            if val.startswith("/") or _has_parent_segment(val):
+                return False
+            continue
+        if base in noarg_opts:
+            continue
+        if base in val_opts:
+            if i >= n:
+                return False
+            val = args[i]
+            i += 1
+            if not val:
+                return False
+            if base == "vet" and val != "off":
+                return False
+            if base == "mod" and val != "readonly":
+                return False
+            if val.startswith("/") or _has_parent_segment(val):
+                return False
+            continue
+        return False
     return True
+
+
+def _pytest_cov_report_allowed(spec, allow_empty=False):
+    if not spec:
+        return allow_empty
+    if spec.startswith("-"):
+        return False
+    rtype, has_colon, rest = spec.partition(":")
+    if rtype not in _PYTEST_COV_REPORT_TYPES:
+        return False
+    if not has_colon:
+        return True
+    if rtype in ("term", "term-missing"):
+        return all(mod in _PYTEST_TERM_MODS for mod in rest.split(":"))
+    if not rest or rest.startswith("/") or _has_parent_segment(rest):
+        return False
+    if re.search(r"[=:\s]", rest):
+        return False
+    return _is_relative_path(rest)
 
 
 def _reject_pytest_options(args):
-    for arg in args:
-        if arg.startswith("@"):
+    # Check ALL raw arguments for response files before advancing past option values (R2-B1-F11).
+    if any(a.startswith("@") for a in args):
+        return False
+    i = 0
+    n = len(args)
+    while i < n:
+        arg = args[i]
+        i += 1
+        if arg == "--cov-report":
+            if i >= n or not _pytest_cov_report_allowed(args[i], allow_empty=False):
+                return False
+            i += 1
+            continue
+        if arg.startswith("--cov-report="):
+            if not _pytest_cov_report_allowed(arg.split("=", 1)[1], allow_empty=True):
+                return False
+            continue
+        if arg in (
+            "-c", "-o", "--config-file", "--override-ini", "--log-file",
+            "--junitxml", "--junit-xml", "--resultlog", "--basetemp",
+            "--rootdir", "--confcutdir", "--debug", "--html", "--cov-config",
+        ):
             return False
-        if arg in ("-c", "-o", "--config-file", "--override-ini", "--log-file", "--junitxml", "--junit-xml", "--resultlog", "--basetemp", "--rootdir", "--confcutdir"):
-            return False
-        if arg.startswith(("-c", "-o", "--config-file=", "--override-ini=", "--log-file=", "--junitxml=", "--junit-xml=", "--resultlog=", "--basetemp=", "--rootdir=", "--confcutdir=")):
+        if arg.startswith((
+            "-c", "-o", "--config-file=", "--override-ini=", "--log-file=",
+            "--junitxml=", "--junit-xml=", "--resultlog=", "--basetemp=",
+            "--rootdir=", "--confcutdir=", "--debug=", "--html=", "--cov-config=",
+        )):
             return False
         if PYTEST_BUNDLED_RE.match(arg):
             return False
@@ -721,8 +1018,18 @@ def _reject_pytest_options(args):
 
 def _reject_cargo_options(args):
     for arg in args:
-        if arg in ("--config", "-Z") or arg.startswith(("--config=", "-Z")):
+        if arg == "--":
+            break
+        if arg in ("--config", "-Z", "--target-dir", "--out-dir", "--artifact-dir"):
             return False
+        if arg.startswith(("--config=", "-Z", "--target-dir=", "--out-dir=", "--artifact-dir=")):
+            return False
+        if arg.startswith("-") and not arg.startswith("--") and arg != "-":
+            for ch in arg[1:]:
+                if ch == "Z":
+                    return False
+                if ch in _CARGO_SHORT_VAL_OPTS:
+                    break
     return True
 
 
@@ -749,7 +1056,7 @@ def _check_relative_positionals(args):
             val = arg.split("=", 1)[1]
             if val.startswith("/") or _has_parent_segment(val):
                 return False
-            if re.search(r"=(?:/|\.\./|\.\.$)", val) or "/../" in val or val.endswith("/.."):
+            if re.search(r"(?:^|[=:\s])(?:/|\.\.(?:/|$))", val):
                 return False
             continue
         if arg.startswith("-"):
@@ -766,7 +1073,7 @@ def _is_test_runner(argv):
     if head == "pytest":
         return _reject_pytest_options(argv[1:]) and _check_relative_positionals(argv[1:])
     if head == "go":
-        return len(argv) >= 2 and argv[1] == "test" and _reject_go_options(argv[2:]) and _check_relative_positionals(argv[2:])
+        return len(argv) >= 2 and argv[1] == "test" and _go_options_allowed(argv[2:]) and _check_relative_positionals(argv[2:])
     if head == "cargo":
         return len(argv) >= 2 and argv[1] == "test" and _reject_cargo_options(argv[2:]) and _check_relative_positionals(argv[2:])
     if head == "make":
@@ -815,16 +1122,22 @@ def _single_optional_file(args):
 
 
 def _py_module_allowed(argv):
-    if len(argv) < 3 or argv[1] != "-m":
+    idx = 1
+    has_isolated = False
+    while idx < len(argv) and argv[idx] in ("-I", "-B"):
+        if argv[idx] == "-I":
+            has_isolated = True
+        idx += 1
+    if idx + 1 >= len(argv) or argv[idx] != "-m":
         return False
-    module = argv[2]
-    rest = argv[3:]
+    module = argv[idx + 1]
+    rest = argv[idx + 2 :]
     if module == "pytest":
         return _reject_pytest_options(rest) and _check_relative_positionals(rest)
     if module == "unittest":
         return _unittest_args(rest)
     if module == "json.tool":
-        return _single_optional_file(rest)
+        return has_isolated and _single_optional_file(rest)
     return False
 
 
@@ -955,9 +1268,19 @@ def _run(argv):
     except PayloadError as exc:
         return deny(f"[bash-hook] BLOCKED: {exc.message} (rule:{exc.rule}).", exc.rule)
 
+    if not home or not os.path.isabs(home):
+        return emit_deny(
+            "[bash-hook] BLOCKED: HOME unset or non-absolute — cannot evaluate Bash gate (rule:env-home)."
+        )
+
     try:
         data = parse_hook_payload(raw, mode="bash")
-    except PayloadError:
+    except PayloadError as exc:
+        if exc.rule == "field-conflict":
+            return deny(
+                "[bash-hook] BLOCKED: conflicting snake_case and camelCase fields (rule:field-conflict).",
+                "field-conflict",
+            )
         return deny(
             "[bash-hook] BLOCKED: invalid JSON, attribution, field conflict, or NUL in payload (rule:schema).",
             "schema",

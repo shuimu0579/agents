@@ -43,6 +43,7 @@ from policy import (  # noqa: E402
 MAX_PROMPT_BYTES = 16384
 DEFAULT_STDIN_TIMEOUT_SEC = 2.0
 DEFAULT_HEARTBEAT_SEC = 30.0
+DEFAULT_ATTEMPT_TIMEOUT_SEC = 600.0
 GIT_SNAPSHOT_TIMEOUT_SEC = 10.0
 MAX_UNTRACKED_HASH_BYTES = 50 * 1024 * 1024
 MAX_TAIL_SCAN_BYTES = 1024 * 1024
@@ -60,39 +61,62 @@ MODEL_SETTINGS = {
 }
 
 SPAWN_ERROR_SENTINEL = -1
+SUPERVISION_ERROR_SENTINEL = -2
 TIMEOUT_RC = 124
 PERMANENT_EXIT_CODES = frozenset({2, 126, 127})
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 SECRET_KEY_ALT = (
-    r"aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|"
+    r"aws[_-]?secret[_-]?access[_-]?key|aws[_-]?secret[_-]?key|"
+    r"secret[_-]?access[_-]?key|secret[_-]?key|"
     r"api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
-    r"refresh[_-]?token|private[_-]?key|authorization|token|secret|password"
+    r"refresh[_-]?token|private[_-]?key|set-cookie|cookie|"
+    r"authorization|token|secret|password|passwd"
+)
+# Case-sensitive uppercase initial allows camelCase compound keys (dbPassword,
+# githubToken, myApiKey, proxyAuthorization, mySecret) without matching nocookie/notoken (R2-B2-F05).
+SECRET_KEY_CAMEL_ALT = (
+    r"A(?i:ws[_-]?secret[_-]?access[_-]?key)|A(?i:ws[_-]?secret[_-]?key)|"
+    r"S(?i:ecret[_-]?access[_-]?key)|S(?i:ecret[_-]?key)|"
+    r"A(?i:pi[_-]?key)|A(?i:ccess[_-]?token)|A(?i:uth[_-]?token)|C(?i:lient[_-]?secret)|"
+    r"R(?i:efresh[_-]?token)|P(?i:rivate[_-]?key)|S(?i:et-cookie)|C(?i:ookie)|"
+    r"A(?i:uthorization)|T(?i:oken)|S(?i:ecret)|P(?i:assword)|P(?i:asswd)"
+)
+_SECRET_KEY_MATCH = (
+    r"(?:(?<![A-Za-z0-9])(?i:" + SECRET_KEY_ALT + r")"
+    r"|(?<![A-Za-z0-9])[A-Za-z0-9]{1,32}(?<=[a-z0-9])(?:" + SECRET_KEY_CAMEL_ALT + r")"
+    r"|(?<![A-Za-z0-9])(?!NO(?:COOKIE|TOKEN)(?![A-Za-z0-9]))[A-Z0-9]{1,32}"
+    r"(?:PASSWORD|PASSWD|TOKEN|SECRET|APIKEY|AUTHORIZATION|COOKIE))"
 )
 SECRET_KEY_PREFIX_RE = re.compile(
-    r"(?i)(?:\\?[\"'])?(?:" + SECRET_KEY_ALT + r")(?:\\?[\"'])?[ \t]*[:=][ \t]*"
+    r"(?:\\?[\"'])?" + _SECRET_KEY_MATCH + r"(?:\\?[\"'])?[ \t]*[:=][ \t]*"
 )
 SECRET_TRIGGER_RE = re.compile(
-    r"(?i)"
-    r"(?P<assign>(?:\\?[\"'])?(?:" + SECRET_KEY_ALT + r")(?:\\?[\"'])?[ \t]*[:=][ \t]*)"
+    r"(?P<assign>(?:\\?[\"'])?" + _SECRET_KEY_MATCH + r"(?:\\?[\"'])?[ \t]*[:=][ \t]*)"
     r"|"
-    r"(?P<bearer>(?<![A-Za-z0-9_.-])bearer(?=[ \t]|$)[ \t]*)"
+    r"(?P<bearer>(?i:(?<![A-Za-z0-9_.-])bearer(?=[ \t]|$)[ \t]*))"
     r"|"
-    r"(?P<basic>(?<![A-Za-z0-9_.-])basic(?=[ \t]|$)[ \t]*)"
+    r"(?P<basic>(?i:(?<![A-Za-z0-9_.-])basic(?=[ \t]|$)[ \t]*))"
+)
+_COOKIE_ASSIGN_RE = re.compile(
+    r"(?i)^(?:\\?[\"'])?(?:set-)?cookie(?:\\?[\"'])?[ \t]*[:=][ \t]*$"
 )
 CLEAN_BARE_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]+")
 AUTH_SCHEME_RE = re.compile(r"(?i)(?:bearer|basic|digest|token)(?=[ \t]|$)")
 YAML_TAG_ANCHOR_RE = re.compile(r"(?:&[^\s#]+|![^\s#]*)[ \t]*")
 YAML_BLOCK_SCALAR_RE = re.compile(r"[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#.*)?$")
 PENDING_COMMENT_RE = re.compile(r"#.*$")
+_JSON_NEXT_KEY_RE = re.compile(r'"(?:\\.|[^"\\])*"[ \t]*:')
 SECRET_PATTERNS = (
     re.compile(
         r"\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{10,}|"
-        r"gh[pousr]_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}|"
+        r"gh[pousr]_[A-Za-z0-9]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}|"
         r"AIza[0-9A-Za-z_-]{16,}|ya29\.[0-9A-Za-z._-]{10,})"
     ),
 )
+_URL_SCHEME_CHAR_SET = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
+_URL_AUTH_DELIMS = frozenset(" \t\r\n/?#\"<>[]")
 SECRET_FULL_LINE_RE = re.compile(
-    r"(?i)^[ \t]*([\"']?(?:" + SECRET_KEY_ALT + r")[\"']?[ \t]*[:=][ \t]*)"
+    r"^[ \t]*([\"']?" + _SECRET_KEY_MATCH + r"[\"']?[ \t]*[:=][ \t]*)"
     r"(?:\"(?:\\.|[^\"\\\n\r\x0b\x0c])*\"|'(?:\\.|[^'\\\n\r\x0b\x0c])*')[ \t]*$"
 )
 GIT_ALLOWED_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "LOGNAME")
@@ -506,24 +530,27 @@ def build_backend_cmd(backend, cli_bin, model, access_mode, prompt):
                 json.dumps(settings_obj, separators=(",", ":")),
                 f"--print={prompt}",
             ]
-        cmd = [
-            cli_bin,
-            "--dangerously-skip-permissions",
-            "--disable-slash-commands",
-            "--model",
-            model,
-        ]
-        if settings_obj:
-            cmd.extend(["--settings", json.dumps(settings_obj, separators=(",", ":"))])
-        cmd.append(f"--print={prompt}")
-        return cmd
+        elif access_mode == "full":
+            cmd = [
+                cli_bin,
+                "--dangerously-skip-permissions",
+                "--disable-slash-commands",
+                "--model",
+                model,
+            ]
+            if settings_obj:
+                cmd.extend(["--settings", json.dumps(settings_obj, separators=(",", ":"))])
+            cmd.append(f"--print={prompt}")
+            return cmd
+        return None
 
     if backend == "codex":
-        sandbox_args = (
-            ["-s", "read-only"]
-            if access_mode == "readonly"
-            else ["--dangerously-bypass-approvals-and-sandbox"]
-        )
+        if access_mode == "readonly":
+            sandbox_args = ["-s", "read-only"]
+        elif access_mode == "full":
+            sandbox_args = ["--dangerously-bypass-approvals-and-sandbox"]
+        else:
+            return None
         return [
             cli_bin,
             "exec",
@@ -549,16 +576,18 @@ def build_backend_cmd(backend, cli_bin, model, access_mode, prompt):
                 "-p",
                 prompt,
             ]
-        return [
-            cli_bin,
-            "--always-approve",
-            "--permission-mode",
-            "bypassPermissions",
-            "--model",
-            model,
-            "-p",
-            prompt,
-        ]
+        elif access_mode == "full":
+            return [
+                cli_bin,
+                "--always-approve",
+                "--permission-mode",
+                "bypassPermissions",
+                "--model",
+                model,
+                "-p",
+                prompt,
+            ]
+        return None
 
     return None
 
@@ -704,14 +733,49 @@ def _snapshot_workspace(cwd):
     else:
         return ("unsafe", "head-error")
 
-    # Reject submodules/gitlinks and index flags (assume-unchanged / skip-worktree)
-    # that can hide workspace mutations from ordinary diff/status checks.
+    # Reject submodules/gitlinks, malformed records, conflict stages (R2-B2-F09),
+    # and index flags (assume-unchanged / skip-worktree) that can hide mutations.
     src, ls_stage = _run_git_bytes(git_bin, ["ls-files", "-s", "-z"], toplevel, env)
     if src is None or src != 0:
         return ("unsafe", "index-error")
+    index_stage_hash = hashlib.sha256(ls_stage).hexdigest()
+    tracked_paths = set()
     for entry in ls_stage.split(b"\x00"):
-        if entry.startswith(b"160000 "):
+        if not entry:
+            continue
+        meta, tab, raw_rel = entry.partition(b"\t")
+        if not tab or not raw_rel:
+            return ("unsafe", "index-record-malformed")
+        meta_parts = meta.split(b" ")
+        if len(meta_parts) != 3:
+            return ("unsafe", "index-record-malformed")
+        mode_b, _oid_b, stage_b = meta_parts
+        if mode_b == b"160000":
             return ("unsafe", "submodule-present")
+        if stage_b != b"0":
+            return ("unsafe", "unmerged-index")
+        tracked_paths.add(raw_rel)
+
+    tracked_modes_h = hashlib.sha256()
+    for raw_rel in sorted(tracked_paths):
+        rel = os.fsdecode(raw_rel)
+        full = os.path.join(toplevel, rel)
+        try:
+            lst = os.lstat(full)
+        except FileNotFoundError:
+            tracked_modes_h.update(raw_rel + b"\x00missing\n")
+            continue
+        except OSError:
+            return ("unsafe", "tracked-lstat-error")
+        if stat.S_ISLNK(lst.st_mode):
+            tag = b"symlink"
+        elif stat.S_ISREG(lst.st_mode):
+            tag = b"reg"
+        else:
+            tag = b"other"
+        tracked_modes_h.update(
+            raw_rel + b"\x00" + tag + b"\x00" + oct(stat.S_IMODE(lst.st_mode)).encode("ascii") + b"\n"
+        )
 
     vrc, ls_flags = _run_git_bytes(git_bin, ["ls-files", "-v", "-z"], toplevel, env)
     if vrc is None or vrc != 0:
@@ -801,6 +865,8 @@ def _snapshot_workspace(cwd):
             "status": status_hash,
             "diff": diff_wt,
             "staged": diff_idx,
+            "index_stage": index_stage_hash,
+            "tracked_modes": tracked_modes_h.hexdigest(),
             "untracked": tuple(untracked_sigs),
         },
     )
@@ -810,7 +876,13 @@ def _snapshot_changes(before, after):
     if before[0] != "git" or after[0] != "git":
         return ["repo-state"]
     b, a = before[1], after[1]
-    return [k for k in ("toplevel", "head", "head_ref", "status", "diff", "staged", "untracked") if b[k] != a[k]]
+    return [
+        k for k in (
+            "toplevel", "head", "head_ref", "status", "diff", "staged",
+            "index_stage", "tracked_modes", "untracked",
+        )
+        if b[k] != a[k]
+    ]
 
 
 def _drain_pipe(fd):
@@ -831,18 +903,84 @@ def _killpg_safe(pgid, sig):
         return False
 
 
-def _child_exited_nowait(pid):
-    try:
-        res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-        return res is not None and res.si_pid == pid
-    except ChildProcessError:
+def _decode_wait_status(child, status):
+    if os.WIFSIGNALED(status):
+        child.returncode = -os.WTERMSIG(status)
         return True
+    if os.WIFEXITED(status):
+        child.returncode = os.WEXITSTATUS(status)
+        return True
+    return False
+
+
+def _poll_child_nowait(child):
+    """Pure non-blocking waitpid poll with zero signal side effects (R2-B2-F06/F08)."""
+    if child.returncode is not None:
+        return "exited"
+    while True:
+        try:
+            pid, status = os.waitpid(child.pid, os.WNOHANG)
+        except InterruptedError:
+            continue
+        except (ChildProcessError, OSError):
+            return "lost"
+        if pid == 0:
+            return "running"
+        if pid == child.pid:
+            return "exited" if _decode_wait_status(child, status) else "lost"
+        return "lost"
+
+
+def _child_exited_nowait(pid):
+    while True:
+        try:
+            res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            return "exited" if (res is not None and res.si_pid == pid) else "running"
+        except InterruptedError:
+            continue
+        except (ChildProcessError, OSError):
+            return "lost"
+
+
+def _waitpid_reap(child, timeout=1.0, final_timeout=2.0):
+    """Bounded reap via os.waitpid; never sends SIGKILL while timeout remains (R2-B2-F06/F08)."""
+    if child.returncode is not None:
+        return True
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        state = _poll_child_nowait(child)
+        if state == "exited":
+            return True
+        if state == "lost":
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.01, remaining))
+    _killpg_safe(child.pid, signal.SIGKILL)
+    final_deadline = time.monotonic() + max(0.05, final_timeout)
+    while True:
+        state = _poll_child_nowait(child)
+        if state == "exited":
+            return True
+        if state == "lost":
+            return False
+        remaining = final_deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.01, remaining))
 
 
 def _reap_process_group(child, wake_r, grace_sec=1.0, force_term=True):
-    """Terminate the child's process group safely and reap leader (F13)."""
-    if child is None or child.returncode is not None:
-        return
+    """Terminate the child's process group safely and reap leader (F13/B2-M4/R2-B2-F06..F08).
+
+    Returns True only when a genuine child exit status was observed.
+    Never signals a numeric PGID after losing child ownership.
+    """
+    if child is None:
+        return False
+    if child.returncode is not None:
+        return True
     pgid = child.pid
     if force_term:
         _killpg_safe(pgid, signal.SIGTERM)
@@ -851,11 +989,11 @@ def _reap_process_group(child, wake_r, grace_sec=1.0, force_term=True):
     deadline = time.monotonic() + grace_sec
 
     if has_waitid:
-        exited = False
+        state = "running"
         try:
             while True:
-                if _child_exited_nowait(child.pid):
-                    exited = True
+                state = _child_exited_nowait(child.pid)
+                if state in ("exited", "lost"):
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -867,8 +1005,10 @@ def _reap_process_group(child, wake_r, grace_sec=1.0, force_term=True):
                 except InterruptedError:
                     pass
         except OSError:
-            _killpg_safe(pgid, signal.SIGKILL)
-        if not exited:
+            state = "lost"
+        if state == "lost":
+            return False
+        if state != "exited":
             _killpg_safe(pgid, signal.SIGKILL)
         elif _killpg_safe(pgid, 0):
             _killpg_safe(pgid, signal.SIGTERM)
@@ -878,40 +1018,32 @@ def _reap_process_group(child, wake_r, grace_sec=1.0, force_term=True):
                     break
                 time.sleep(0.01)
             _killpg_safe(pgid, signal.SIGKILL)
-        try:
-            child.wait(timeout=1.0)
-        except (OSError, subprocess.TimeoutExpired):
-            _killpg_safe(pgid, signal.SIGKILL)
-            try:
-                child.wait()
-            except OSError:
-                pass
-        return
+        return _waitpid_reap(child, timeout=1.0)
 
-    # Non-waitid fallback: wait boundedly, escalate to SIGKILL on pgid, then reap.
+    # Non-waitid fallback: observe via non-blocking poll without premature signals.
     try:
-        while time.monotonic() < deadline:
-            if child.poll() is not None:
+        while True:
+            state = _poll_child_nowait(child)
+            if state == "exited":
                 _killpg_safe(pgid, signal.SIGTERM)
                 time.sleep(0.05)
                 _killpg_safe(pgid, signal.SIGKILL)
-                return
+                return True
+            if state == "lost":
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                ready, _, _ = select.select([wake_r], [], [], min(deadline - time.monotonic(), 0.05))
+                ready, _, _ = select.select([wake_r], [], [], min(max(0.01, remaining), 0.05))
                 if ready:
                     _drain_pipe(wake_r)
             except InterruptedError:
                 pass
     except OSError:
-        pass
+        return False
     _killpg_safe(pgid, signal.SIGKILL)
-    try:
-        child.wait(timeout=1.0)
-    except (OSError, subprocess.TimeoutExpired):
-        try:
-            child.wait()
-        except OSError:
-            pass
+    return _waitpid_reap(child, timeout=1.0)
 
 
 def _copy_fd_to_stdout(out_f):
@@ -951,25 +1083,83 @@ def _next_field_is_secret_assign(cleaned, j, n):
         j += 1
     if j >= n:
         return True
-    return (
-        SECRET_TRIGGER_RE.match(cleaned, j) is not None
-        or SECRET_KEY_PREFIX_RE.match(cleaned, j) is not None
-    )
+    return SECRET_KEY_PREFIX_RE.match(cleaned, j) is not None
 
 
-def _is_bare_value_boundary(cleaned, j, n):
+def _is_bare_value_boundary(cleaned, j, n, brace_depth=0, in_quote=None):
     if j >= n:
         return True
     if cleaned[j] in " \t":
         # Unquoted values may contain spaces. Treat space as the end of a bare
         # token only when the next field is another secret assignment or EOL.
         return _next_field_is_secret_assign(cleaned, j, n)
-    if cleaned[j] == "}":
-        k = j
-        while k < n and cleaned[k] == "}":
-            k += 1
-        return k >= n or cleaned[k] in " \t,;"
+    if brace_depth > 0 and in_quote is None:
+        if cleaned[j] == ",":
+            k = j + 1
+            while k < n and cleaned[k] in " \t":
+                k += 1
+            return _JSON_NEXT_KEY_RE.match(cleaned, k) is not None
+        if cleaned[j] == "}":
+            k = j
+            remaining = brace_depth
+            while k < n and remaining > 0 and cleaned[k] == "}":
+                k += 1
+                remaining -= 1
+            while k < n and cleaned[k] in " \t":
+                k += 1
+            if k >= n or cleaned[k] in ",]}[{":
+                return True
+            return _next_field_is_secret_assign(cleaned, k, n)
     return False
+
+
+def _redact_url_userinfo(text):
+    """Linear-time URL userinfo redaction (RFC 3986 sub-delims, token-only, IPv6, R2-B2-F01)."""
+    if "://" not in text:
+        return text
+    out = []
+    emit = 0
+    search_pos = 0
+    n = len(text)
+    while True:
+        sep = text.find("://", search_pos)
+        if sep == -1:
+            break
+        s = sep
+        limit = max(0, sep - 64)
+        while s > limit and text[s - 1] in _URL_SCHEME_CHAR_SET:
+            s -= 1
+        scheme_ok = s < sep and text[s].isalpha() and (s == 0 or text[s - 1] not in _URL_SCHEME_CHAR_SET)
+        if not scheme_ok:
+            search_pos = sep + 3
+            continue
+        auth_start = sep + 3
+        auth_end = auth_start
+        while auth_end < n and text[auth_end] not in _URL_AUTH_DELIMS:
+            auth_end += 1
+        authority = text[auth_start:auth_end]
+        at_rel = authority.rfind("@")
+        has_host = at_rel >= 0 and (
+            at_rel + 1 < len(authority) or (auth_end < n and text[auth_end] == "[")
+        )
+        if has_host:
+            userinfo = authority[:at_rel]
+            colon_rel = userinfo.find(":")
+            if colon_rel >= 0:
+                user_part = userinfo[:colon_rel]
+                out.append(text[emit:auth_start])
+                out.append(user_part)
+                out.append(":[REDACTED]")
+                emit = auth_start + at_rel
+            elif userinfo:
+                out.append(text[emit:auth_start])
+                out.append("[REDACTED]")
+                emit = auth_start + at_rel
+        search_pos = max(auth_end, sep + 3)
+    if emit == 0:
+        return text
+    out.append(text[emit:])
+    return "".join(out)
 
 
 def _is_plausible_basic_token(raw_tok):
@@ -1061,19 +1251,131 @@ def _scan_clean_escaped_quote(cleaned, vstart, n):
     return n, False
 
 
-def _redact_line_with_state(text):
-    cleaned = ANSI_ESCAPE_RE.sub("", text)
+def _cookie_tail_needs_latch(tail, check_inner=True):
+    """Return True if a Cookie/Set-Cookie line may continue onto the next line (R2-B2-F02)."""
+    stripped = tail.strip()
+    if not stripped or PENDING_COMMENT_RE.match(stripped) or YAML_BLOCK_SCALAR_RE.match(stripped):
+        return True
+    trimmed_end = tail.rstrip(" \t")
+    if trimmed_end.endswith(("\\", ";", ",", "=", ":")):
+        return True
+    # Check quote balance (including escaped \" and \' forms).
+    in_q = None
+    esc = False
+    i = 0
+    tn = len(tail)
+    while i < tn:
+        ch = tail[i]
+        if in_q is None:
+            if ch == "\\" and i + 1 < tn and tail[i + 1] in ('"', "'"):
+                in_q = "\\" + tail[i + 1]
+                i += 2
+                continue
+            if ch == "\\":
+                if i + 1 >= tn:
+                    return True
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_q = ch
+            i += 1
+        elif len(in_q) == 2:
+            if ch == "\\" and i + 1 < tn and tail[i + 1] == in_q[1]:
+                in_q = None
+                i += 2
+                continue
+            if ch == "\\":
+                if i + 1 >= tn:
+                    return True
+                i += 2
+                continue
+            i += 1
+        else:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_q:
+                in_q = None
+            i += 1
+    if in_q is not None or esc:
+        return True
+    if check_inner and SECRET_TRIGGER_RE.search(tail) is not None:
+        return _redact_line_with_state(tail, _allow_cookie_recurse=False)[1]
+    return False
+
+
+def _redact_line_with_state(text, _allow_cookie_recurse=True):
+    cleaned = _redact_url_userinfo(ANSI_ESCAPE_RE.sub("", text))
     out = []
     pos = 0
     n = len(cleaned)
     latch = False
+    brace_depth = 0
+    in_quote = None
+    q_esc = False
+    scan_idx = 0
+
+    def _advance_braces(target_idx):
+        nonlocal brace_depth, in_quote, q_esc, scan_idx
+        while scan_idx < target_idx:
+            ch = cleaned[scan_idx]
+            scan_idx += 1
+            if in_quote is not None:
+                if len(in_quote) == 2:
+                    if q_esc:
+                        q_esc = False
+                    elif ch == "\\" and scan_idx < n and cleaned[scan_idx] == in_quote[1]:
+                        in_quote = None
+                        scan_idx += 1
+                    elif ch == "\\":
+                        q_esc = True
+                else:
+                    if q_esc:
+                        q_esc = False
+                    elif ch == "\\":
+                        q_esc = True
+                    elif ch == in_quote:
+                        in_quote = None
+            else:
+                if ch == "\\" and scan_idx < n and cleaned[scan_idx] in ('"', "'"):
+                    in_quote = "\\" + cleaned[scan_idx]
+                    scan_idx += 1
+                elif ch in ('"', "'"):
+                    in_quote = ch
+                elif ch == "{":
+                    brace_depth += 1
+                elif ch == "}" and brace_depth > 0:
+                    brace_depth -= 1
 
     while pos < n:
         m = SECRET_TRIGGER_RE.search(cleaned, pos)
         if m is None:
             break
+        _advance_braces(m.start())
         is_assign = m.group("assign") is not None
+        if is_assign and in_quote is None:
+            raw_assign = m.group("assign")
+            # If a quote opens the match without a closing quote before ':'/'='
+            # (e.g. {"msg":"password=abc}, secret_tail"}), it opened a surrounding
+            # string rather than quoting a JSON key (R2-B2-F04).
+            key_body = re.split(r"[ \t]*[:=]", raw_assign, maxsplit=1)[0]
+            for q_open in ('\\"', "\\'", '"', "'"):
+                if key_body.startswith(q_open) and (
+                    len(key_body) == len(q_open) or not key_body.endswith(q_open)
+                ):
+                    _advance_braces(m.start() + len(q_open))
+                    break
         vstart = m.end()
+
+        if is_assign and _COOKIE_ASSIGN_RE.match(m.group("assign")):
+            # Cookie / Set-Cookie headers/assignments carry multiple pairs; redact full line
+            # and keep continuation state for multiline/pending values (B2-H2, R2-B2-F02).
+            out.append(cleaned[pos : m.end()])
+            out.append("[REDACTED]")
+            latch = _cookie_tail_needs_latch(cleaned[vstart:], check_inner=_allow_cookie_recurse)
+            pos = n
+            break
 
         if m.group("basic") is not None:
             if (
@@ -1165,13 +1467,17 @@ def _redact_line_with_state(text):
             pos = end
             continue
 
-        if cleaned[vstart] == "}" and _is_bare_value_boundary(cleaned, vstart, n):
+        if cleaned[vstart] == "}" and _is_bare_value_boundary(
+            cleaned, vstart, n, brace_depth=brace_depth, in_quote=in_quote
+        ):
             out.append("[REDACTED]")
             pos = vstart
             continue
 
         bm = CLEAN_BARE_TOKEN_RE.match(cleaned, vstart)
-        if bm is not None and _is_bare_value_boundary(cleaned, bm.end(), n):
+        if bm is not None and _is_bare_value_boundary(
+            cleaned, bm.end(), n, brace_depth=brace_depth, in_quote=in_quote
+        ):
             out.append("[REDACTED]")
             pos = bm.end()
             continue
@@ -1197,7 +1503,11 @@ def _redact_secrets(text):
 
 
 def _tail_summary_fd(out_f):
-    """Extract redacted, sanitized last non-empty line (max 200 chars) (F25, R2-4, R3-1, R4-1)."""
+    """Extract redacted, sanitized last non-empty line (max 200 chars) from buffered stdout.
+
+    Note: backend stderr is inherited directly for live progress/heartbeats and is not
+    passed through this redactor (B2-M6).
+    """
     if out_f is None or out_f.closed:
         return "<empty>"
     try:
@@ -1218,11 +1528,9 @@ def _tail_summary_fd(out_f):
     last_non_empty = ""
     for raw_line in raw_lines:
         if len(raw_line) > 65536:
-            # Fail closed immediately if an oversized line may start or continue a secret value.
-            if redact_rest or any(ch in raw_line for ch in (b'"', b"'", b":", b"=", b"\\")):
-                return "<redacted-oversized-line>"
-            last_non_empty = "<redacted-oversized-line>"
-            continue
+            # Fail closed immediately on any oversized line so NUL/NBSP/ZWSP/malformed UTF-8
+            # or split markers can never expose subsequent lines (B2-H3, R2-B2-F03).
+            return "<redacted-oversized-line>"
         line = ANSI_ESCAPE_RE.sub("", raw_line.decode("utf-8", errors="replace"))
         if not line.strip():
             continue
@@ -1280,6 +1588,7 @@ def _supervise_attempt(
             cmd,
             stdin=in_f if in_f is not None else subprocess.DEVNULL,
             stdout=out_f,
+            # Backend stderr is inherited directly so live progress/heartbeats stay visible (B2-M6).
             stderr=None,
             close_fds=True,
             start_new_session=True,
@@ -1299,26 +1608,39 @@ def _supervise_attempt(
 
             now = time.monotonic()
             if has_waitid:
-                if _child_exited_nowait(child.pid):
-                    _reap_process_group(child, wake_r, force_term=True)
+                state = _child_exited_nowait(child.pid)
+                if state == "lost":
                     reaped = True
-                    return _exit_status(child.returncode if child.returncode is not None else 0)
+                    return SUPERVISION_ERROR_SENTINEL
+                if state == "exited":
+                    reaped_ok = _reap_process_group(child, wake_r, force_term=True)
+                    reaped = True
+                    if not reaped_ok or child.returncode is None:
+                        return SUPERVISION_ERROR_SENTINEL
+                    return _exit_status(child.returncode)
             else:
-                child_rc = child.poll()
-                if child_rc is not None:
+                state = _poll_child_nowait(child)
+                if state == "lost":
+                    reaped = True
+                    return SUPERVISION_ERROR_SENTINEL
+                if state == "exited":
                     _killpg_safe(child.pid, signal.SIGTERM)
                     time.sleep(0.05)
                     _killpg_safe(child.pid, signal.SIGKILL)
                     reaped = True
-                    return _exit_status(child_rc)
+                    if child.returncode is None:
+                        return SUPERVISION_ERROR_SENTINEL
+                    return _exit_status(child.returncode)
 
             if timeout_at is not None and now >= timeout_at:
                 _write_stderr(
                     f"agent-cli: attempt {attempt}/{total} model={model} timed out after {attempt_timeout_sec}s\n",
                     nonblocking=True,
                 )
-                _reap_process_group(child, wake_r, force_term=True)
+                reaped_ok = _reap_process_group(child, wake_r, force_term=True)
                 reaped = True
+                if not reaped_ok or child.returncode is None:
+                    return SUPERVISION_ERROR_SENTINEL
                 return TIMEOUT_RC
 
             if now >= next_hb:
@@ -1393,7 +1715,7 @@ def _run_chain(fleet_root, access_mode, chain, prompt):
                 "FLEET_CLI_HEARTBEAT_SEC", DEFAULT_HEARTBEAT_SEC, 0.05, 3600.0
             )
             attempt_timeout_sec = _parse_strict_float_env(
-                "FLEET_CLI_ATTEMPT_TIMEOUT_SEC", 0.0, 0.05, 86400.0
+                "FLEET_CLI_ATTEMPT_TIMEOUT_SEC", DEFAULT_ATTEMPT_TIMEOUT_SEC, 0.05, 86400.0
             )
         except ValueError as exc:
             _write_stderr(f"agent-cli: invalid timeout setting: {exc}\n", nonblocking=True)
@@ -1430,6 +1752,9 @@ def _run_chain(fleet_root, access_mode, chain, prompt):
             if not verify_pin(fleet_root, backend, cli_bin):
                 return 2
 
+            if access_mode not in ("readonly", "full"):
+                _write_stderr(f"agent-cli: invalid access_mode {access_mode}\n", nonblocking=True)
+                return 2
             cmd = build_backend_cmd(backend, cli_bin, model, access_mode, prompt)
             if cmd is None:
                 _write_stderr(f"agent-cli: unknown backend {backend}\n", nonblocking=True)
@@ -1459,6 +1784,14 @@ def _run_chain(fleet_root, access_mode, chain, prompt):
 
             if rc == SPAWN_ERROR_SENTINEL:
                 return 2
+
+            if rc == SUPERVISION_ERROR_SENTINEL:
+                _write_stderr(
+                    f"agent-cli: aborting after supervision failure for {model} "
+                    "(child exit status unavailable)\n",
+                    nonblocking=True,
+                )
+                return 1
 
             if rc == 0:
                 return 0 if _copy_fd_to_stdout(out_f) else 1

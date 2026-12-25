@@ -27,7 +27,16 @@ echo "==> hook E2E: settings registration + executable payload chain"
 
 TMP_ROOT="$(mktemp -d)" || { echo "FATAL: mktemp -d failed" >&2; exit 2; }
 [[ -n "$TMP_ROOT" && -d "$TMP_ROOT" ]] || { echo "FATAL: invalid TMP_ROOT" >&2; exit 2; }
-trap 'chmod -R u+rwx "$TMP_ROOT" 2>/dev/null; rm -rf -- "$TMP_ROOT"' EXIT
+_CLEANED=0
+_cleanup() {
+  if [[ "$_CLEANED" -eq 1 ]]; then return; fi
+  _CLEANED=1
+  chmod -R u+rwx "$TMP_ROOT" 2>/dev/null || true
+  rm -rf -- "$TMP_ROOT"
+}
+trap _cleanup EXIT
+trap '_cleanup; exit 130' INT
+trap '_cleanup; exit 143' TERM
 mkdir -p "$TMP_ROOT/home/.claude" "$TMP_ROOT/fixture-home/.claude" "$TMP_ROOT/cwd" || exit 2
 
 # Always validate the tracked repository fixture against an isolated checkout copy
@@ -110,6 +119,20 @@ try:
         "CLAUDE_CONFIG_DIR": temp + "/home/.claude",
         "TMPDIR": temp,
     }
+    bashenv_marker = os.path.join(temp, f"bashenv-{mode}.hit")
+    bashenv_script = os.path.join(temp, f"bashenv-{mode}.sh")
+    with open(bashenv_script, "w", encoding="utf-8") as fh:
+        fh.write(f"printf hit > '{bashenv_marker}'\n")
+    # Control: verify plain bash -c executes BASH_ENV marker.
+    subprocess.run(
+        ["/bin/bash", "-c", ":"],
+        env={"PATH": os.environ["PATH"], "BASH_ENV": bashenv_script},
+        capture_output=True, timeout=5,
+    )
+    if not os.path.exists(bashenv_marker):
+        raise ValueError("BASH_ENV marker control did not fire under plain bash")
+    os.unlink(bashenv_marker)
+
     if mode == "write":
         for tool, registered in commands.items():
             for command in registered:
@@ -134,14 +157,41 @@ try:
                     if protected:
                         response = json.loads(result.stdout)["hookSpecificOutput"]
                         if (response.get("permissionDecision") != "deny"
-                                or "rule:self-protect" not in response.get("permissionDecisionReason", "")):
+                                or "(rule:self-protect)" not in response.get("permissionDecisionReason", "")):
                             raise ValueError(f"{tool} denied for wrong reason: {result.stdout}")
+                # R2-B1-F07: direct registered launch resists SHELLOPTS=noexec and BASH_ENV independently.
+                deny_payload = json.dumps({
+                    "agent_type": "mark",
+                    "tool_name": tool,
+                    "hook_event_name": "PreToolUse",
+                    "cwd": temp + "/cwd",
+                    "tool_input": {"file_path": temp + "/cwd/test.txt"},
+                })
+                for extra_name, extra_env in (
+                    ("SHELLOPTS", {"SHELLOPTS": "noexec"}),
+                    ("BASH_ENV", {"BASH_ENV": bashenv_script}),
+                ):
+                    if os.path.exists(bashenv_marker):
+                        os.unlink(bashenv_marker)
+                    p_env = dict(env, **extra_env)
+                    r2 = subprocess.run(
+                        [command], input=deny_payload, text=True,
+                        capture_output=True, cwd=temp + "/cwd", env=p_env, timeout=5,
+                    )
+                    if r2.returncode != 2:
+                        raise ValueError(f"{tool} under {extra_name}: exit={r2.returncode} want=2")
+                    if os.path.exists(bashenv_marker):
+                        raise ValueError(f"{tool} under {extra_name} executed BASH_ENV marker")
+                    resp2 = json.loads(r2.stdout)["hookSpecificOutput"]
+                    if (resp2.get("permissionDecision") != "deny"
+                            or "(rule:read-only-role)" not in resp2.get("permissionDecisionReason", "")):
+                        raise ValueError(f"{tool} under {extra_name} wrong reason: {r2.stdout}")
     else:
         for command in commands["Bash"]:
             for cmd_str, want_rc, want_rule in (
                 ("git status", 0, None),
-                ("cp x hooks/y", 2, "rule:allowlist"),
-                ("git status\necho bad", 2, "rule:no-shell-meta"),
+                ("cp x hooks/y", 2, "(rule:allowlist)"),
+                ("git status\necho bad", 2, "(rule:no-shell-meta)"),
             ):
                 payload = {
                     "agent_type": "vorenus",
@@ -161,6 +211,32 @@ try:
                     if (response.get("permissionDecision") != "deny"
                             or want_rule not in response.get("permissionDecisionReason", "")):
                         raise ValueError(f"Bash denied for wrong reason: {result.stdout}")
+            deny_payload = json.dumps({
+                "agent_type": "mark",
+                "tool_name": "Bash",
+                "hook_event_name": "PreToolUse",
+                "cwd": temp + "/cwd",
+                "tool_input": {"command": "pwd"},
+            })
+            for extra_name, extra_env in (
+                ("SHELLOPTS", {"SHELLOPTS": "noexec"}),
+                ("BASH_ENV", {"BASH_ENV": bashenv_script}),
+            ):
+                if os.path.exists(bashenv_marker):
+                    os.unlink(bashenv_marker)
+                p_env = dict(env, **extra_env)
+                r2 = subprocess.run(
+                    [command], input=deny_payload, text=True,
+                    capture_output=True, cwd=temp + "/cwd", env=p_env, timeout=5,
+                )
+                if r2.returncode != 2:
+                    raise ValueError(f"Bash under {extra_name}: exit={r2.returncode} want=2")
+                if os.path.exists(bashenv_marker):
+                    raise ValueError(f"Bash under {extra_name} executed BASH_ENV marker")
+                resp2 = json.loads(r2.stdout)["hookSpecificOutput"]
+                if (resp2.get("permissionDecision") != "deny"
+                        or "(rule:allowlist)" not in resp2.get("permissionDecisionReason", "")):
+                    raise ValueError(f"Bash under {extra_name} wrong reason: {r2.stdout}")
 except (OSError, ValueError, TypeError, AttributeError, KeyError, re.error, subprocess.TimeoutExpired) as exc:
     print(f"registration FAIL: {exc}", file=sys.stderr)
     sys.exit(1)

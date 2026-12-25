@@ -91,7 +91,7 @@ chain had to be implemented there.
   [0015](0015-anthory-default-orchestrator-neon-route.md),
   [0016](0016-external-cli-first-for-all-roles.md)
 * Still in force: [0007](0007-orchestrator-standing-git-authority.md),
-  [0017](0017-external-cli-full-host-access.md),
+  [0017](0017-full-host-access-for-external-cli-routes.md),
   [0003](0003-enforcement-boundary-and-accepted-residual-risk.md)
 * Implementation: `hooks/lib/executor.sh`, `tools/agent-cli.sh`, `posca.md`,
   `anthory.md`, `tests/hooks.test.sh`

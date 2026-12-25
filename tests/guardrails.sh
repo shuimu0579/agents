@@ -463,7 +463,20 @@ fi
 # Discover agent *.md vs contract table (prune matches bash_gate.py PRUNED_SCAN_DIRS).
 DISCOVERED=()
 find_tmp="$(mktemp)" || { fail "fleet: cannot create temp file for discovery"; exit 1; }
-trap 'rm -f -- "$find_tmp"' EXIT
+probe_dir=""
+_FIND_CLEANED=0
+_cleanup_find_tmp() {
+  if [[ "$_FIND_CLEANED" -eq 1 ]]; then return; fi
+  _FIND_CLEANED=1
+  rm -f -- "$find_tmp"
+  if [[ -n "$probe_dir" ]]; then
+    rm -rf -- "$probe_dir"
+    probe_dir=""
+  fi
+}
+trap _cleanup_find_tmp EXIT
+trap '_cleanup_find_tmp; exit 130' INT
+trap '_cleanup_find_tmp; exit 143' TERM
 md_links="$(find . \( -path './.git' -o -path './.tokenize' -o -path './.cc-suite' -o -path './.claude' \) -prune -o -name '*.md' -type l -print)" || {
   fail "fleet: recursive Markdown symlink scan failed"
   md_links=""
@@ -545,6 +558,7 @@ if command -v python3 >/dev/null 2>&1 && [[ -f hooks/restrict-bash-by-agent.sh &
     printf '%s' '{"agent_type":"mark","tool_input":{"command":"git status"}}' | env -i PATH="$PATH" HOME="$probe_dir" TMPDIR="$probe_dir" "$TEST_BASH" "$AGENTS_DIR/hooks/restrict-bash-by-agent.sh" >/dev/null 2>&1 || f5_def_rc=$?
     printf '%s' '{"agent_type":"mark","tool_input":{"command":"git status"}}' | env -i PATH="$PATH" HOME="$probe_dir" TMPDIR="$probe_dir" "$TEST_BASH" "$probe_dir/hooks/restrict-bash-by-agent.sh" >/dev/null 2>&1 || f5_mod_rc=$?
     rm -rf -- "$probe_dir"
+    probe_dir=""
     if [[ "$f5_def_rc" -eq 2 && "$f5_mod_rc" -eq 0 ]]; then
       note "fleet: Bash gate behaviorally follows config/agent-contract.tsv"
     else

@@ -18,7 +18,7 @@ outside those hooks with unrestricted host permissions (`--dangerously-skip-perm
 reviewed code, diffs, or web content could therefore modify hooks or host settings.
 
 The number `0022` preserves the identifier assigned during the 2026-12-21 Grill review
-(`F06`) and already cited by `AGENTS.md`, role definitions, and tests (`0020`–`0021`
+(`F06`) and already cited by `docs/fleet-handbook.md`, role definitions, and tests (`0020`–`0021`
 remain unallocated).
 
 Should `review_cli` roles retain ADR 0017 full host access, or be scoped to backend

@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by ADR-0018
 date: 2026-11-23
 supersedes: 0008 (anthory route only)
 ---
