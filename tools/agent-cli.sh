@@ -25,17 +25,18 @@ SCRIPT_DIR="$(CDPATH='' cd -- "$_dir" 2>/dev/null && pwd -P)" || { echo "agent-c
 FLEET_ROOT="$(CDPATH='' cd -- "${SCRIPT_DIR}/.." 2>/dev/null && pwd -P)" || { echo "agent-cli: cannot resolve fleet root" >&2; exit 2; }
 DISPATCH_PY="${FLEET_ROOT}/hooks/lib/py/cli_dispatch.py"
 
-PY_BIN=""
-for cand in /usr/local/bin/python3 /opt/homebrew/bin/python3 /usr/bin/python3; do
-  if [[ -x "$cand" ]]; then
-    PY_BIN="$cand"
-    break
-  fi
-done
-if [[ -z "$PY_BIN" ]]; then
-  echo "agent-cli: trusted python3 is required (/usr/local/bin, /opt/homebrew/bin, or /usr/bin)" >&2
+TRUSTED_PY_LIB="${FLEET_ROOT}/hooks/lib/trusted-python.sh"
+if [[ ! -f "$TRUSTED_PY_LIB" || -L "$TRUSTED_PY_LIB" ]]; then
+  echo "agent-cli: required trusted python bootstrap missing or symlinked: $TRUSTED_PY_LIB" >&2
   exit 2
 fi
+# shellcheck disable=SC1090
+. "$TRUSTED_PY_LIB"
+PY_BIN=""
+PY_BIN="$(select_trusted_python)" || {
+  echo "agent-cli: trusted python3 is required (/usr/bin, /usr/local/bin, or /opt/homebrew/bin; root-owned, non-group/world-writable)" >&2
+  exit 2
+}
 if [[ ! -f "$DISPATCH_PY" ]]; then
   echo "agent-cli: required dispatcher helper missing: $DISPATCH_PY" >&2
   exit 2

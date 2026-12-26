@@ -18,8 +18,18 @@ mkdir -p "${HOME}/.cache" || exit 2
 SHIM_ROOT="$(mktemp -d "${HOME}/.cache/fleet-scripts-test.XXXXXX")" || exit 2
 chmod 700 "$SHIM_ROOT" || exit 2
 UNTRUSTED_TMP=""
+CONC_PIDS=""
+_CLEANUP_DONE=0
 
 cleanup() {
+  local pid
+  [[ "$_CLEANUP_DONE" -eq 1 ]] && return 0
+  _CLEANUP_DONE=1
+  for pid in $CONC_PIDS; do
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  CONC_PIDS=""
   chmod -R u+rwx "$TMPD" "$SHIM_ROOT" 2>/dev/null || true
   rm -rf -- "$TMPD" "$SHIM_ROOT"
   if [[ -n "$UNTRUSTED_TMP" ]]; then
@@ -32,8 +42,10 @@ trap 'cleanup; exit 143' TERM
 
 PASS=0
 FAIL=0
-ok()  { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$1"; }
-bad() { FAIL=$((FAIL + 1)); printf 'FAIL  %s\n' "$1" >&2; }
+SKIP=0
+ok()   { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$1"; }
+bad()  { FAIL=$((FAIL + 1)); printf 'FAIL  %s\n' "$1" >&2; }
+skip() { SKIP=$((SKIP + 1)); printf 'SKIP  %s\n' "$1"; }
 
 TOML_PY=""
 for cand in /usr/local/bin/python3 /opt/homebrew/bin/python3 /usr/bin/python3; do
@@ -678,10 +690,14 @@ fi
 echo "==> tools/pin-clis.sh tests"
 
 PIN_FLEET="$TMPD/pin-fleet"
-mkdir -p "$PIN_FLEET/tools" "$PIN_FLEET/hooks/lib/py" || exit 2
+mkdir -p "$PIN_FLEET/tools" "$PIN_FLEET/hooks/lib/py" "$PIN_FLEET/config" || exit 2
 cp "$PIN_SCRIPT" "$PIN_FLEET/tools/pin-clis.sh" && chmod +x "$PIN_FLEET/tools/pin-clis.sh" || exit 2
+cp "$REPO_ROOT/tools/agent-cli.sh" "$PIN_FLEET/tools/agent-cli.sh" && chmod +x "$PIN_FLEET/tools/agent-cli.sh" || exit 2
+cp "$REPO_ROOT/hooks/lib/trusted-python.sh" "$PIN_FLEET/hooks/lib/trusted-python.sh" || exit 2
 cp "$REPO_ROOT/hooks/lib/py/cli_dispatch.py" "$PIN_FLEET/hooks/lib/py/cli_dispatch.py" || exit 2
 cp "$REPO_ROOT/hooks/lib/py/policy.py" "$PIN_FLEET/hooks/lib/py/policy.py" || exit 2
+cp "$REPO_ROOT/config/agent-contract.tsv" "$PIN_FLEET/config/agent-contract.tsv" || exit 2
+cp "$REPO_ROOT/config/cli-routes.tsv" "$PIN_FLEET/config/cli-routes.tsv" || exit 2
 
 PIN_SHIMS="$SHIM_ROOT/pin"
 mkdir -p "$PIN_SHIMS" && chmod 700 "$PIN_SHIMS" || exit 2
@@ -689,59 +705,184 @@ for b in agy codex grok; do
   printf '#!/bin/sh\necho %s\n' "$b" > "$PIN_SHIMS/$b" && chmod 755 "$PIN_SHIMS/$b" || exit 2
 done
 
-# Invalid args exit 2 without touching pin file.
-rc=0
-env -i PATH="$PIN_SHIMS:$PATH" HOME="$MIR_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$PIN_FLEET/tools/pin-clis.sh" --help >/dev/null 2>&1 || rc=$?
-rc2=0
-env -i PATH="$PIN_SHIMS:$PATH" HOME="$MIR_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$PIN_FLEET/tools/pin-clis.sh" --chek >/dev/null 2>&1 || rc2=$?
-rc3=0
-env -i PATH="$PIN_SHIMS:$PATH" HOME="$MIR_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$PIN_FLEET/tools/pin-clis.sh" --check extra >/dev/null 2>&1 || rc3=$?
-[[ "$rc" -eq 2 && "$rc2" -eq 2 && "$rc3" -eq 2 && ! -e "$PIN_FLEET/tools/cli-sha256" ]] \
-  && ok "pin-clis rejects invalid args without creating pin file" \
-  || bad "pin-clis invalid args failed ($rc/$rc2/$rc3)"
+# Helper (#4, #19, #23, #39): run pin-clis.sh in an isolated env with controlled utility PATH.
+run_pin_cmd() {
+  local fleet="$1" shims="$2" out_f="$3" err_f="$4"
+  shift 4
+  env -i PATH="${shims}:/usr/bin:/bin" HOME="$MIR_HOME" TMPDIR="$TMPD" \
+    "$TEST_BASH" "$fleet/tools/pin-clis.sh" "$@" >"$out_f" 2>"$err_f"
+}
+
+# Helper (#19, #34): assert rejection rc, diagnostic substring, unchanged manifest, zero leftovers.
+assert_pin_reject() {
+  local desc="$1" fleet="$2" shims="$3" want_rc="$4" want_err="$5"
+  shift 5
+  local pin_f="$fleet/tools/cli-sha256" snap="$TMPD/pin-reject.snap" had_pin=0
+  local out_f="$TMPD/pin-reject.out" err_f="$TMPD/pin-reject.err" rc=0 left_ok=1 leftovers=""
+  if [[ -f "$pin_f" && ! -L "$pin_f" ]]; then
+    cp "$pin_f" "$snap" || exit 2
+    had_pin=1
+  fi
+  run_pin_cmd "$fleet" "$shims" "$out_f" "$err_f" "$@" || rc=$?
+  leftovers="$(count_matches "$fleet/tools" '.cli-sha256.*')" || left_ok=0
+  local intact=1
+  if [[ "$had_pin" -eq 1 ]]; then
+    cmp -s "$snap" "$pin_f" || intact=0
+  else
+    [[ ! -e "$pin_f" && ! -L "$pin_f" ]] || intact=0
+  fi
+  local err_text=""
+  err_text="$(cat "$err_f" 2>/dev/null || true)"
+  if [[ "$rc" -eq "$want_rc" && "$left_ok" -eq 1 && "$leftovers" == "0" && "$intact" -eq 1 && "$err_text" == *"$want_err"* ]]; then
+    ok "$desc"
+  else
+    bad "$desc (rc=$rc want=$want_rc intact=$intact leftovers=$leftovers err=[$err_text])"
+  fi
+}
+
+# Helper (#14, #23): clone $PIN_FLEET with verified pin.ref and copy selected shims safely.
+setup_pin_fixture() {
+  local dest_fleet="$1" dest_shims="$2" b
+  shift 2
+  cp -R "$PIN_FLEET" "$dest_fleet" || exit 2
+  cp "$TMPD/pin.ref" "$dest_fleet/tools/cli-sha256" || exit 2
+  cmp -s "$TMPD/pin.ref" "$dest_fleet/tools/cli-sha256" || exit 2
+  chmod 644 "$dest_fleet/tools/cli-sha256" || exit 2
+  mkdir -p "$dest_shims" && chmod 700 "$dest_shims" || exit 2
+  for b in "$@"; do
+    cp "$PIN_SHIMS/$b" "$dest_shims/$b" || exit 2
+    cmp -s "$PIN_SHIMS/$b" "$dest_shims/$b" || exit 2
+    chmod 755 "$dest_shims/$b" || exit 2
+  done
+}
+
+# Helper (#14, #23): append unique marker comment to a shim copy and keep executable mode.
+mutate_shim() {
+  local shim_path="$1" tag="$2"
+  printf '# %s\n' "$tag" >> "$shim_path" || exit 2
+  chmod 755 "$shim_path" || exit 2
+}
+
+# Helper (#39): confirm --resolve returns exact expected physical shim path (not host fallback).
+assert_resolved_shims() {
+  local fleet="$1" shims_path="$2"
+  shift 2
+  python3 -I -B - "$fleet" "$shims_path" "$MIR_HOME" "$TMPD" "$@" <<'PY'
+import os, subprocess, sys
+fleet, shims_path, home, tmpd = sys.argv[1:5]
+env = {"PATH": f"{shims_path}:/usr/bin:/bin", "HOME": home, "TMPDIR": tmpd}
+helper = os.path.join(fleet, "hooks", "lib", "py", "cli_dispatch.py")
+for item in sys.argv[5:]:
+    backend, want = item.split("=", 1)
+    got = subprocess.check_output(
+        [sys.executable, "-I", "-B", helper, "--resolve", fleet, backend],
+        env=env,
+        text=True,
+    ).strip()
+    assert got == os.path.realpath(want), (backend, got, os.path.realpath(want))
+PY
+}
+
+# Helper (#16, #23, #32): verify exact raw canonical 3-row manifest bytes, digests, and stderr review diff.
+assert_manifest_exact() {
+  local before="$1" after="$2" err_f="$3" changed_csv="$4"
+  shift 4
+  python3 -I -B - "$before" "$after" "$err_f" "$changed_csv" "$@" <<'PY'
+import hashlib, re, sys
+from pathlib import Path
+
+EXPECTED = ("agy", "codex", "grok")
+
+def load_strict(path):
+    raw = Path(path).read_bytes()
+    assert b"\r" not in raw, f"CR byte found in {path}: {raw!r}"
+    assert raw.endswith(b"\n"), f"missing trailing LF in {path}: {raw!r}"
+    lines = raw.decode("utf-8", errors="strict")[:-1].split("\n")
+    assert len(lines) == 3, f"expected 3 rows in {path}, got {lines!r}"
+    out = {}
+    seen = []
+    for line in lines:
+        m = re.fullmatch(r"(agy|codex|grok) ([0-9a-f]{64})", line)
+        assert m, f"malformed row in {path}: {line!r}"
+        name, digest = m.group(1), m.group(2)
+        assert name not in out, f"duplicate backend {name} in {path}"
+        seen.append(name)
+        out[name] = digest
+    assert tuple(seen) == EXPECTED, f"unexpected backend order/set in {path}: {seen!r}"
+    canon = "".join(f"{b} {out[b]}\n" for b in EXPECTED).encode("utf-8")
+    assert raw == canon, f"non-canonical bytes in {path}: {raw!r}"
+    return out
+
+before = load_strict(sys.argv[1])
+after = load_strict(sys.argv[2])
+err_text = Path(sys.argv[3]).read_text(encoding="utf-8")
+changed = set(x for x in sys.argv[4].split(",") if x)
+shim_map = dict(item.split("=", 1) for item in sys.argv[5:])
+
+for b in EXPECTED:
+    if b in changed:
+        with open(shim_map[b], "rb") as fh:
+            want = hashlib.sha256(fh.read()).hexdigest()
+        assert after[b] == want and after[b] != before[b], (b, before[b], after[b], want)
+        assert f"-{b} {before[b]}" in err_text, err_text
+        assert f"+{b} {after[b]}" in err_text, err_text
+    else:
+        assert after[b] == before[b], (b, before[b], after[b])
+        assert f"-{b} " not in err_text and f"+{b} " not in err_text, err_text
+PY
+}
+
+# Representative invalid-arg checks (exhaustive parser matrix lives in cli_dispatch_test.py, #27).
+assert_pin_reject "pin-clis rejects --help without creating pin file" "$PIN_FLEET" "$PIN_SHIMS" 2 "usage:" --help
+assert_pin_reject "pin-clis rejects --check extra without creating pin file" "$PIN_FLEET" "$PIN_SHIMS" 2 "usage:" --check extra
 
 # Missing pin file: --check exits 1.
 rc=0
-env -i PATH="$PIN_SHIMS:$PATH" HOME="$MIR_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$PIN_FLEET/tools/pin-clis.sh" --check >/dev/null 2>&1 || rc=$?
+run_pin_cmd "$PIN_FLEET" "$PIN_SHIMS" "$TMPD/p.out" "$TMPD/p.err" --check || rc=$?
 [[ "$rc" -eq 1 ]] && ok "pin-clis --check exits 1 when pin file missing" \
                   || bad "pin-clis --check missing returned rc=$rc (want 1)"
 
 # Write pins, verify mode 0644 + 3 valid 64-hex lines + --check exit 0.
 wrc=0
-env -i PATH="$PIN_SHIMS:$PATH" HOME="$MIR_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$PIN_FLEET/tools/pin-clis.sh" >/dev/null 2>&1 || wrc=$?
+run_pin_cmd "$PIN_FLEET" "$PIN_SHIMS" "$TMPD/p.out" "$TMPD/p.err" || wrc=$?
 crc=0
-env -i PATH="$PIN_SHIMS:$PATH" HOME="$MIR_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$PIN_FLEET/tools/pin-clis.sh" --check >/dev/null 2>&1 || crc=$?
+run_pin_cmd "$PIN_FLEET" "$PIN_SHIMS" "$TMPD/p.out" "$TMPD/p.err" --check || crc=$?
 left_ok=1
 leftovers="$(count_matches "$PIN_FLEET/tools" '.cli-sha256.*')" || left_ok=0
 if [[ "$wrc" -eq 0 && "$crc" -eq 0 && "$left_ok" -eq 1 && "$(file_mode "$PIN_FLEET/tools/cli-sha256")" == "644" \
    && "$leftovers" == "0" ]] \
    && python3 -I -B -c '
 import re, sys
-lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+from pathlib import Path
+raw = Path(sys.argv[1]).read_bytes()
+assert b"\r" not in raw and raw.endswith(b"\n"), raw
+lines = raw.decode("utf-8", errors="strict")[:-1].split("\n")
 assert len(lines) == 3, lines
 for want, line in zip(("agy", "codex", "grok"), lines):
     assert re.fullmatch(rf"{want} [0-9a-f]{{64}}", line), line
-' "$PIN_FLEET/tools/cli-sha256"; then
-  ok "pin-clis writes 3 exact 64-hex pins (0644), --check passes, zero temp leftovers"
+' "$PIN_FLEET/tools/cli-sha256" \
+   && assert_resolved_shims "$PIN_FLEET" "$PIN_SHIMS" "agy=$PIN_SHIMS/agy" "codex=$PIN_SHIMS/codex" "grok=$PIN_SHIMS/grok"; then
+  ok "pin-clis writes 3 exact canonical 64-hex pins (0644), --check passes, zero temp leftovers"
 else
   bad "pin-clis write/check failed (wrc=$wrc crc=$crc left_ok=$left_ok leftovers=$leftovers)"
 fi
 
 cp "$PIN_FLEET/tools/cli-sha256" "$TMPD/pin.ref" || exit 2
 
-# Mutate one shim: --check exits 1 without overwriting pin.
-printf '# upgraded\n' >> "$PIN_SHIMS/codex"
+# Mutate an isolated copy of codex so baseline $PIN_SHIMS stays aligned with pin.ref (N3).
+STALE_FLEET="$TMPD/pin-stale-fleet"
+STALE_SHIMS="$SHIM_ROOT/pin-stale"
+setup_pin_fixture "$STALE_FLEET" "$STALE_SHIMS" agy codex grok
+mutate_shim "$STALE_SHIMS/codex" "upgraded"
 rc=0
-env -i PATH="$PIN_SHIMS:$PATH" HOME="$MIR_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$PIN_FLEET/tools/pin-clis.sh" --check >/dev/null 2>&1 || rc=$?
-if [[ "$rc" -eq 1 ]] && cmp -s "$TMPD/pin.ref" "$PIN_FLEET/tools/cli-sha256"; then
+run_pin_cmd "$STALE_FLEET" "$STALE_SHIMS" "$TMPD/p.out" "$TMPD/p.err" --check || rc=$?
+if [[ "$rc" -eq 1 ]] && cmp -s "$TMPD/pin.ref" "$STALE_FLEET/tools/cli-sha256"; then
   ok "pin-clis --check detects stale pin without mutating cli-sha256"
 else
   bad "pin-clis stale check failed (rc=$rc)"
 fi
 
 # Missing backend (grok absent): exits 127 and leaves existing cli-sha256 byte-identical.
-# Use an isolated fleet copy whose cli_dispatch.py wrapper returns 127 only for grok,
-# so this test cannot fake-pass on missing bash or find a host-installed /opt/homebrew/bin/grok.
 MISS_FLEET="$TMPD/pin-miss-fleet"
 cp -R "$PIN_FLEET" "$MISS_FLEET" || exit 2
 mv "$MISS_FLEET/hooks/lib/py/cli_dispatch.py" "$MISS_FLEET/hooks/lib/py/cli_dispatch_real.py" || exit 2
@@ -749,41 +890,339 @@ cat > "$MISS_FLEET/hooks/lib/py/cli_dispatch.py" <<'PY'
 import os
 import sys
 
-if sys.argv[-1:] == ["grok"]:
-    sys.exit(127)
 _PY_DIR = os.path.dirname(os.path.realpath(__file__))
 if _PY_DIR not in sys.path:
     sys.path.insert(0, _PY_DIR)
 import cli_dispatch_real  # noqa: E402
-sys.exit(cli_dispatch_real.main())
+
+_orig_resolve = cli_dispatch_real.resolve_cli_bin
+
+def _missing_grok(fleet_root, name, *args, **kwargs):
+    if name == "grok":
+        return None, 127
+    return _orig_resolve(fleet_root, name, *args, **kwargs)
+
+cli_dispatch_real.resolve_cli_bin = _missing_grok
+if __name__ == "__main__":
+    sys.exit(cli_dispatch_real.main())
 PY
 PARTIAL_SHIMS="$SHIM_ROOT/pin-partial"
 mkdir -p "$PARTIAL_SHIMS" && chmod 700 "$PARTIAL_SHIMS" || exit 2
-cp "$PIN_SHIMS/agy" "$PARTIAL_SHIMS/agy"
-cp "$PIN_SHIMS/codex" "$PARTIAL_SHIMS/codex"
-miss_out=""
-rc=0
-miss_out="$(env -i PATH="$PARTIAL_SHIMS:/usr/bin:/bin" HOME="$MIR_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$MISS_FLEET/tools/pin-clis.sh" 2>&1)" || rc=$?
-left_ok=1
-leftovers="$(count_matches "$MISS_FLEET/tools" '.cli-sha256.*')" || left_ok=0
-if [[ "$rc" -eq 127 && "$left_ok" -eq 1 && "$miss_out" == *"pin-clis: grok not found on PATH"* && "$leftovers" == "0" ]] \
-   && cmp -s "$TMPD/pin.ref" "$MISS_FLEET/tools/cli-sha256"; then
-  ok "F14: pin-clis exits 127 on missing grok with diagnostic and preserves existing cli-sha256 (zero leftovers)"
-else
-  bad "F14: pin-clis missing backend failed (rc=$rc leftovers=$leftovers out=[$miss_out])"
-fi
+cp "$PIN_SHIMS/agy" "$PARTIAL_SHIMS/agy" || exit 2
+cp "$PIN_SHIMS/codex" "$PARTIAL_SHIMS/codex" || exit 2
+assert_pin_reject "F14: pin-clis exits 127 on missing grok with diagnostic and preserves manifest" \
+  "$MISS_FLEET" "$PARTIAL_SHIMS" 127 "pin-clis: grok not found on PATH"
 
 # Untrusted /tmp backend: exits 2 and preserves existing cli-sha256.
 UNTRUSTED_TMP="$(mktemp -d /tmp/pin-untrusted.XXXXXX)" || exit 2
 cp "$PIN_SHIMS/agy" "$UNTRUSTED_TMP/agy" && chmod 755 "$UNTRUSTED_TMP/agy" || exit 2
-rc=0
-env -i PATH="$UNTRUSTED_TMP:$PIN_SHIMS:$PATH" HOME="$MIR_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$PIN_FLEET/tools/pin-clis.sh" >/dev/null 2>&1 || rc=$?
-left_ok=1
-leftovers="$(count_matches "$PIN_FLEET/tools" '.cli-sha256.*')" || left_ok=0
-if [[ "$rc" -eq 2 && "$left_ok" -eq 1 && "$leftovers" == "0" ]] && cmp -s "$TMPD/pin.ref" "$PIN_FLEET/tools/cli-sha256"; then
-  ok "F14: pin-clis rejects /tmp binary (rc=2) and preserves existing cli-sha256 (zero leftovers)"
+assert_pin_reject "F14: pin-clis rejects /tmp binary (rc=2) and preserves existing cli-sha256" \
+  "$PIN_FLEET" "$UNTRUSTED_TMP:$PIN_SHIMS" 2 "refusing untrusted"
+
+# #3: --list-backends matches policy.VALID_BACKENDS exactly.
+if python3 -I -B - "$PIN_FLEET" <<'PY'
+import os, subprocess, sys
+fleet = sys.argv[1]
+sys.path.insert(0, os.path.join(fleet, "hooks", "lib", "py"))
+import policy
+out = subprocess.check_output(
+    [sys.executable, "-I", "-B", os.path.join(fleet, "hooks", "lib", "py", "cli_dispatch.py"), "--list-backends"],
+    text=True,
+).splitlines()
+assert out == sorted(policy.VALID_BACKENDS), (out, policy.VALID_BACKENDS)
+PY
+then
+  ok "#3: cli_dispatch.py --list-backends matches policy.VALID_BACKENDS"
 else
-  bad "F14: pin-clis untrusted backend failed (rc=$rc leftovers=$leftovers)"
+  bad "#3: --list-backends mismatch"
+fi
+
+# #8/#9/#15/#31/#37/#44: Paired maintenance (--check) AND runtime (agent-cli.sh) manifest trust parity
+# with positive control and execution marker verification.
+PARITY_SHIMS="$SHIM_ROOT/pin-parity"
+mkdir -p "$PARITY_SHIMS" && chmod 700 "$PARITY_SHIMS" || exit 2
+for b in agy codex grok; do
+  printf '#!/bin/sh\n[ -n "${PARITY_MARKER:-}" ] && : > "$PARITY_MARKER"\necho %s\n' "$b" > "$PARITY_SHIMS/$b" && chmod 755 "$PARITY_SHIMS/$b" || exit 2
+done
+PARITY_CTRL="$TMPD/pin-parity-ctrl"
+cp -R "$PIN_FLEET" "$PARITY_CTRL" || exit 2
+rm -f "$PARITY_CTRL/tools/cli-sha256" || exit 2
+run_pin_cmd "$PARITY_CTRL" "$PARITY_SHIMS" "$TMPD/pc.out" "$TMPD/pc.err" || exit 2
+PARITY_MARK="$TMPD/parity.marker"
+rm -f "$PARITY_MARK" || exit 2
+pc_chk=0; run_pin_cmd "$PARITY_CTRL" "$PARITY_SHIMS" "$TMPD/pc2.out" "$TMPD/pc2.err" --check || pc_chk=$?
+pc_rt=0; env -i PATH="$PARITY_SHIMS:/usr/bin:/bin" HOME="$MIR_HOME" TMPDIR="$TMPD" PARITY_MARKER="$PARITY_MARK" "$TEST_BASH" "$PARITY_CTRL/tools/agent-cli.sh" mark "hi" >/dev/null 2>&1 || pc_rt=$?
+[[ "$pc_chk" -eq 0 && "$pc_rt" -eq 0 && -e "$PARITY_MARK" ]] \
+  && ok "#9/#31: manifest trust parity positive control passes both --check and runtime" \
+  || bad "#9/#31: parity positive control failed (chk=$pc_chk rt=$pc_rt)"
+
+for shape in symlink group-writable hardlink; do
+  if [[ "$shape" == "group-writable" && "$(id -u)" -eq 0 ]]; then
+    skip "#8/#15/#31: real-FS group-writable check (uid 0)"
+    continue
+  fi
+  PF="$TMPD/pin-parity-${shape}"
+  cp -R "$PARITY_CTRL" "$PF" || exit 2
+  case "$shape" in
+    symlink)
+      rm -f "$PF/tools/cli-sha256" || exit 2
+      ln -s "$PARITY_CTRL/tools/cli-sha256" "$PF/tools/cli-sha256" || exit 2
+      ;;
+    group-writable)
+      chmod 664 "$PF/tools/cli-sha256" || exit 2
+      ;;
+    hardlink)
+      chmod 644 "$PF/tools/cli-sha256" || exit 2
+      ln "$PF/tools/cli-sha256" "$PF/tools/cli-sha256.link" || exit 2
+      ;;
+  esac
+  chk_rc=0; run_pin_cmd "$PF" "$PARITY_SHIMS" "$TMPD/p-${shape}.out" "$TMPD/p-${shape}.err" --check || chk_rc=$?
+  chk_err="$(cat "$TMPD/p-${shape}.err" 2>/dev/null || true)"
+  rm -f "$PARITY_MARK" || exit 2
+  rt_rc=0; rt_err="$(env -i PATH="$PARITY_SHIMS:/usr/bin:/bin" HOME="$MIR_HOME" TMPDIR="$TMPD" PARITY_MARKER="$PARITY_MARK" "$TEST_BASH" "$PF/tools/agent-cli.sh" mark "hi" 2>&1)" || rt_rc=$?
+  if [[ "$chk_rc" -eq 2 && "$chk_err" == *"invalid or untrusted pin manifest"* \
+     && "$rt_rc" -eq 2 && "$rt_err" == *"cannot read or validate pin file"* && ! -e "$PARITY_MARK" ]]; then
+    ok "#9/#31/#44: ${shape} manifest rejected by both --check and runtime (marker absent)"
+  else
+    bad "#9/#31/#44: ${shape} parity failed (chk=$chk_rc rt=$rt_rc mark=$([[ -e "$PARITY_MARK" ]] && echo yes || echo no))"
+  fi
+done
+
+# #14/#23/#32/#33/#35/#39: Selective refresh with unselected backends absent/untrusted,
+# multi-backend, incomplete manifest, directory destination, --force-replace recovery,
+# refresh failure preservation, and synchronized concurrent updates.
+SEL_FLEET="$TMPD/pin-sel-fleet"
+SEL_SHIMS="$SHIM_ROOT/pin-sel"
+setup_pin_fixture "$SEL_FLEET" "$SEL_SHIMS" codex
+mutate_shim "$SEL_SHIMS/codex" "codex-host-changed"
+# Deterministically report grok absent (127) regardless of host /opt/homebrew/bin/grok (#33, #39).
+mv "$SEL_FLEET/hooks/lib/py/cli_dispatch.py" "$SEL_FLEET/hooks/lib/py/cli_dispatch_real.py" || exit 2
+cat > "$SEL_FLEET/hooks/lib/py/cli_dispatch.py" <<'PY'
+import os, sys
+_PY_DIR = os.path.dirname(os.path.realpath(__file__))
+if _PY_DIR not in sys.path:
+    sys.path.insert(0, _PY_DIR)
+import cli_dispatch_real  # noqa: E402
+_orig_resolve = cli_dispatch_real.resolve_cli_bin
+def _missing_grok(fleet_root, name, *args, **kwargs):
+    if name == "grok":
+        return None, 127
+    return _orig_resolve(fleet_root, name, *args, **kwargs)
+cli_dispatch_real.resolve_cli_bin = _missing_grok
+if __name__ == "__main__":
+    sys.exit(cli_dispatch_real.main())
+PY
+assert_resolved_shims "$SEL_FLEET" "$UNTRUSTED_TMP:$SEL_SHIMS" "codex=$SEL_SHIMS/codex" || exit 2
+sel_err="$TMPD/sel.err"
+sel_rc=0
+run_pin_cmd "$SEL_FLEET" "$UNTRUSTED_TMP:$SEL_SHIMS" "$TMPD/sel.out" "$sel_err" --backend codex || sel_rc=$?
+if [[ "$sel_rc" -eq 0 ]] && assert_manifest_exact "$TMPD/pin.ref" "$SEL_FLEET/tools/cli-sha256" "$sel_err" "codex" "codex=$SEL_SHIMS/codex"; then
+  ok "#9/#32/#33: --backend codex refreshes only codex without hashing absent/untrusted unselected CLIs"
+else
+  bad "#9/#32/#33: selective --backend codex failed (rc=$sel_rc err=$(cat "$sel_err" 2>/dev/null || true))"
+fi
+
+# Refresh failure on second selected backend preserves manifest and leaves no temp files (#35).
+assert_pin_reject "#35: --backend codex --backend agy with untrusted agy fails (rc=2) and preserves manifest" \
+  "$SEL_FLEET" "$UNTRUSTED_TMP:$SEL_SHIMS" 2 "refusing untrusted" --backend codex --backend agy
+
+# Multi-backend selective refresh (--backend agy --backend grok, #35).
+MULTI_FLEET="$TMPD/pin-multi-fleet"
+MULTI_SHIMS="$SHIM_ROOT/pin-multi"
+setup_pin_fixture "$MULTI_FLEET" "$MULTI_SHIMS" agy grok
+mutate_shim "$MULTI_SHIMS/agy" "multi-agy-changed"
+mutate_shim "$MULTI_SHIMS/grok" "multi-grok-changed"
+assert_resolved_shims "$MULTI_FLEET" "$MULTI_SHIMS" "agy=$MULTI_SHIMS/agy" "grok=$MULTI_SHIMS/grok" || exit 2
+multi_err="$TMPD/multi.err"
+multi_rc=0
+run_pin_cmd "$MULTI_FLEET" "$MULTI_SHIMS" "$TMPD/multi.out" "$multi_err" --backend agy --backend grok || multi_rc=$?
+if [[ "$multi_rc" -eq 0 ]] && assert_manifest_exact "$TMPD/pin.ref" "$MULTI_FLEET/tools/cli-sha256" "$multi_err" "agy,grok" "agy=$MULTI_SHIMS/agy" "grok=$MULTI_SHIMS/grok"; then
+  ok "#35: --backend agy --backend grok updates both and preserves codex"
+else
+  bad "#35: multi-backend selective refresh failed (rc=$multi_rc err=$(cat "$multi_err" 2>/dev/null || true))"
+fi
+
+# Incomplete manifest rejected for selective refresh; invalid rejected without --force-replace; directory rejected.
+INC_FLEET="$TMPD/pin-inc-fleet"
+cp -R "$PIN_FLEET" "$INC_FLEET" || exit 2
+head -n 2 "$TMPD/pin.ref" > "$INC_FLEET/tools/cli-sha256" && chmod 644 "$INC_FLEET/tools/cli-sha256" || exit 2
+assert_pin_reject "#11/#35: selective refresh rejects incomplete manifest (rc=2) without mutation" \
+  "$INC_FLEET" "$MULTI_SHIMS" 2 "complete, trusted manifest" --backend agy
+
+BAD_FLEET="$TMPD/pin-bad-fleet"
+cp -R "$PIN_FLEET" "$BAD_FLEET" || exit 2
+printf 'not-a-manifest\n' > "$BAD_FLEET/tools/cli-sha256" && chmod 644 "$BAD_FLEET/tools/cli-sha256" || exit 2
+assert_pin_reject "#6/#35: full refresh refuses corrupted manifest without --force-replace" \
+  "$BAD_FLEET" "$PIN_SHIMS" 2 "--force-replace"
+fr_rc=0; run_pin_cmd "$BAD_FLEET" "$PIN_SHIMS" "$TMPD/fr.out" "$TMPD/fr.err" --force-replace || fr_rc=$?
+[[ "$fr_rc" -eq 0 ]] && ok "#6/#35: --force-replace recovers corrupted manifest (rc=0)" \
+                     || bad "#6/#35: --force-replace failed (rc=$fr_rc)"
+
+DIR_FLEET="$TMPD/pin-dir-dest"
+cp -R "$PIN_FLEET" "$DIR_FLEET" || exit 2
+rm -f "$DIR_FLEET/tools/cli-sha256" && mkdir -p "$DIR_FLEET/tools/cli-sha256" || exit 2
+dir_rc=0; run_pin_cmd "$DIR_FLEET" "$PIN_SHIMS" "$TMPD/dd.out" "$TMPD/dd.err" || dir_rc=$?
+[[ "$dir_rc" -eq 2 && -d "$DIR_FLEET/tools/cli-sha256" ]] \
+  && ok "#12: pin-clis refuses directory manifest destination (rc=2)" \
+  || bad "#12: directory destination check failed (rc=$dir_rc)"
+
+# Synchronized concurrent selective refreshes serialize under directory flock (#10, #14, #35).
+CONC_FLEET="$TMPD/pin-conc-fleet"
+CONC_SHIMS="$SHIM_ROOT/pin-conc"
+setup_pin_fixture "$CONC_FLEET" "$CONC_SHIMS" agy codex grok
+mutate_shim "$CONC_SHIMS/agy" "conc-agy"
+mutate_shim "$CONC_SHIMS/codex" "conc-codex"
+assert_resolved_shims "$CONC_FLEET" "$CONC_SHIMS" "agy=$CONC_SHIMS/agy" "codex=$CONC_SHIMS/codex" "grok=$CONC_SHIMS/grok" || exit 2
+mv "$CONC_FLEET/hooks/lib/py/cli_dispatch.py" "$CONC_FLEET/hooks/lib/py/cli_dispatch_real.py" || exit 2
+cat > "$CONC_FLEET/hooks/lib/py/cli_dispatch.py" <<'PY'
+import os, sys, time
+_PY_DIR = os.path.dirname(os.path.realpath(__file__))
+if _PY_DIR not in sys.path:
+    sys.path.insert(0, _PY_DIR)
+import cli_dispatch_real as cd  # noqa: E402
+def _wait(p):
+    end = time.monotonic() + 3.0
+    while not os.path.exists(p) and time.monotonic() < end:
+        time.sleep(0.01)
+    if not os.path.exists(p):
+        raise RuntimeError(f"timed out waiting for {p}")
+role = os.environ.get("CONC_ROLE", "")
+p1_loaded = os.environ["CONC_P1_LOADED"]
+p2_started = os.environ["CONC_P2_STARTED"]
+p1_written = os.environ["CONC_P1_WRITTEN"]
+p2_order = os.environ["CONC_P2_ORDER"]
+orig_load = cd._load_existing_for_write
+orig_write = cd._write_pin_manifest_atomic
+orig_lock = cd._acquire_tools_dir_lock
+if role == "p1":
+    def _load1(*a, **kw):
+        res = orig_load(*a, **kw)
+        with open(p1_loaded, "w", encoding="utf-8"):
+            pass
+        _wait(p2_started)
+        time.sleep(0.25)
+        return res
+    def _write1(*a, **kw):
+        ok = orig_write(*a, **kw)
+        if ok:
+            with open(p1_written, "w", encoding="utf-8"):
+                pass
+        return ok
+    cd._load_existing_for_write = _load1
+    cd._write_pin_manifest_atomic = _write1
+elif role == "p2":
+    def _lock2(tools_dir):
+        _wait(p1_loaded)
+        with open(p2_started, "w", encoding="utf-8"):
+            pass
+        return orig_lock(tools_dir)
+    def _load2(*a, **kw):
+        with open(p2_order, "w", encoding="utf-8") as fh:
+            fh.write("after" if os.path.exists(p1_written) else "before")
+        return orig_load(*a, **kw)
+    cd._acquire_tools_dir_lock = _lock2
+    cd._load_existing_for_write = _load2
+if __name__ == "__main__":
+    sys.exit(cd.main())
+PY
+C_LOADED="$TMPD/conc-p1-loaded"; C_STARTED="$TMPD/conc-p2-started"; C_WRITTEN="$TMPD/conc-p1-written"; C_ORDER="$TMPD/conc-p2-order"
+env -i PATH="${CONC_SHIMS}:/usr/bin:/bin" HOME="$MIR_HOME" TMPDIR="$TMPD" \
+  CONC_ROLE=p1 CONC_P1_LOADED="$C_LOADED" CONC_P2_STARTED="$C_STARTED" CONC_P1_WRITTEN="$C_WRITTEN" CONC_P2_ORDER="$C_ORDER" \
+  "$TEST_BASH" "$CONC_FLEET/tools/pin-clis.sh" --backend agy >"$TMPD/c1.out" 2>"$TMPD/c1.err" &
+p1=$!
+CONC_PIDS="$p1"
+env -i PATH="${CONC_SHIMS}:/usr/bin:/bin" HOME="$MIR_HOME" TMPDIR="$TMPD" \
+  CONC_ROLE=p2 CONC_P1_LOADED="$C_LOADED" CONC_P2_STARTED="$C_STARTED" CONC_P1_WRITTEN="$C_WRITTEN" CONC_P2_ORDER="$C_ORDER" \
+  "$TEST_BASH" "$CONC_FLEET/tools/pin-clis.sh" --backend codex >"$TMPD/c2.out" 2>"$TMPD/c2.err" &
+p2=$!
+CONC_PIDS="$p1 $p2"
+c1_rc=0; wait "$p1" || c1_rc=$?
+CONC_PIDS="$p2"
+c2_rc=0; wait "$p2" || c2_rc=$?
+CONC_PIDS=""
+cat "$TMPD/c1.err" "$TMPD/c2.err" > "$TMPD/conc.err" || exit 2
+c_order="$(cat "$C_ORDER" 2>/dev/null || true)"
+if [[ "$c1_rc" -eq 0 && "$c2_rc" -eq 0 && "$c_order" == "after" ]] \
+   && assert_manifest_exact "$TMPD/pin.ref" "$CONC_FLEET/tools/cli-sha256" "$TMPD/conc.err" "agy,codex" "agy=$CONC_SHIMS/agy" "codex=$CONC_SHIMS/codex"; then
+  ok "#10/#35: synchronized concurrent selective refreshes serialize and preserve both updates"
+else
+  bad "#10/#35: concurrent selective refreshes failed (c1=$c1_rc c2=$c2_rc order=$c_order)"
+fi
+
+# #18/#36: Both wrappers refuse symlinked trusted-python.sh; selector checks intermediate-hop ancestors & returns real target.
+TP_BAD_FLEET="$TMPD/tp-bad-fleet"
+cp -R "$PIN_FLEET" "$TP_BAD_FLEET" || exit 2
+rm -f "$TP_BAD_FLEET/hooks/lib/trusted-python.sh" || exit 2
+ln -s "$PIN_FLEET/hooks/lib/trusted-python.sh" "$TP_BAD_FLEET/hooks/lib/trusted-python.sh" || exit 2
+tp1=0; env -i PATH="$PIN_SHIMS:/usr/bin:/bin" HOME="$MIR_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$TP_BAD_FLEET/tools/pin-clis.sh" --check >/dev/null 2>&1 || tp1=$?
+tp2=0; env -i PATH="$PIN_SHIMS:/usr/bin:/bin" HOME="$MIR_HOME" TMPDIR="$TMPD" "$TEST_BASH" "$TP_BAD_FLEET/tools/agent-cli.sh" mark "hi" >/dev/null 2>&1 || tp2=$?
+tp_hop_ok=0
+if "$TEST_BASH" -c '
+  set -uo pipefail
+  . "$1"
+  sel="$(select_trusted_python)" || exit 1
+  [[ -f "$sel" && ! -L "$sel" && -x "$sel" ]] || exit 1
+  # Genuine 2-hop symlink chain: a/b/link1 -> e/f/link2 -> c/d/real_py.
+  tp_root="$(cd "$2" && pwd -P)/tp-hop-test" || exit 2
+  mkdir -p "$tp_root/a/b" "$tp_root/e/f" "$tp_root/c/d" || exit 2
+  printf "#!/bin/sh\nexit 0\n" > "$tp_root/c/d/real_py" && chmod 755 "$tp_root/c/d/real_py" || exit 2
+  ln -s "$tp_root/c/d/real_py" "$tp_root/e/f/link2" || exit 2
+  ln -s "$tp_root/e/f/link2" "$tp_root/a/b/link1" || exit 2
+  _tp_stat_uid_mode() {
+    case "$1" in
+      "$tp_root/a") printf "%s %s\n" "$TP_TEST_A_UID" "$TP_TEST_A_MODE" ;;
+      "$tp_root/e") printf "%s %s\n" "$TP_TEST_E_UID" "$TP_TEST_E_MODE" ;;
+      *) printf "0 755\n" ;;
+    esac
+  }
+  TP_TEST_A_UID=0 TP_TEST_A_MODE=755 TP_TEST_E_UID=0 TP_TEST_E_MODE=755
+  got="$(_tp_resolve_trusted_python "$tp_root/a/b/link1")" || exit 1
+  [[ "$got" == "$tp_root/c/d/real_py" ]] || exit 1
+  TP_TEST_A_UID=0 TP_TEST_A_MODE=775 TP_TEST_E_UID=0 TP_TEST_E_MODE=755
+  ! _tp_resolve_trusted_python "$tp_root/a/b/link1" >/dev/null || exit 1
+  TP_TEST_A_UID=501 TP_TEST_A_MODE=755 TP_TEST_E_UID=0 TP_TEST_E_MODE=755
+  ! _tp_resolve_trusted_python "$tp_root/a/b/link1" >/dev/null || exit 1
+  TP_TEST_A_UID=0 TP_TEST_A_MODE=755 TP_TEST_E_UID=0 TP_TEST_E_MODE=775
+  ! _tp_resolve_trusted_python "$tp_root/a/b/link1" >/dev/null || exit 1
+  TP_TEST_A_UID=0 TP_TEST_A_MODE=755 TP_TEST_E_UID=501 TP_TEST_E_MODE=755
+  ! _tp_resolve_trusted_python "$tp_root/a/b/link1" >/dev/null || exit 1
+' _ "$PIN_FLEET/hooks/lib/trusted-python.sh" "$TMPD"; then
+  tp_hop_ok=1
+fi
+if [[ "$tp1" -eq 2 && "$tp2" -eq 2 && "$tp_hop_ok" -eq 1 ]]; then
+  ok "#18/#36: wrappers reject symlinked bootstrap; selector validates intermediate hop ancestors and returns resolved path"
+else
+  bad "#18/#36: trusted-python check failed (tp1=$tp1 tp2=$tp2 hop=$tp_hop_ok)"
+fi
+
+# #37/N3: two-host fixture (Host A passes --check on A before Host B diverges on agy only).
+HOST_A_FLEET="$TMPD/pin-host-a"
+HOST_B_SHIMS="$SHIM_ROOT/pin-host-b"
+setup_pin_fixture "$HOST_A_FLEET" "$HOST_B_SHIMS" agy codex grok
+ha_rc=0
+run_pin_cmd "$HOST_A_FLEET" "$PIN_SHIMS" "$TMPD/ha.out" "$TMPD/ha.err" --check || ha_rc=$?
+mutate_shim "$HOST_B_SHIMS/agy" "host-b-agy-older"
+assert_resolved_shims "$HOST_A_FLEET" "$HOST_B_SHIMS" "agy=$HOST_B_SHIMS/agy" "codex=$HOST_B_SHIMS/codex" "grok=$HOST_B_SHIMS/grok" || exit 2
+cp "$HOST_A_FLEET/tools/cli-sha256" "$TMPD/host-a.pin" || exit 2
+hb_rc=0
+run_pin_cmd "$HOST_A_FLEET" "$HOST_B_SHIMS" "$TMPD/hb.out" "$TMPD/hb.err" --check || hb_rc=$?
+hb_err="$(cat "$TMPD/hb.err" 2>/dev/null || true)"
+hb_verify=1
+python3 -I -B - "$HOST_A_FLEET" "$HOST_B_SHIMS" <<'PY' >/dev/null 2>&1 || hb_verify=0
+import os, sys
+fleet, shims = sys.argv[1:3]
+sys.path.insert(0, os.path.join(fleet, "hooks", "lib", "py"))
+import cli_dispatch as cd
+assert cd.verify_pin(fleet, "agy", os.path.join(shims, "agy")) is False
+assert cd.verify_pin(fleet, "codex", os.path.join(shims, "codex")) is True
+assert cd.verify_pin(fleet, "grok", os.path.join(shims, "grok")) is True
+PY
+if [[ "$ha_rc" -eq 0 && "$hb_rc" -eq 1 && "$hb_verify" -eq 1 ]] \
+   && [[ "$hb_err" == *"-agy "* && "$hb_err" == *"+agy "* && "$hb_err" != *"-codex "* && "$hb_err" != *"+codex "* && "$hb_err" != *"-grok "* && "$hb_err" != *"+grok "* ]] \
+   && cmp -s "$TMPD/host-a.pin" "$HOST_A_FLEET/tools/cli-sha256"; then
+  ok "#37/N3: two-host pin passes Host A, fails Host B --check on agy only (rc=1, non-mutating) and verify_pin"
+else
+  bad "#37/N3: two-host mismatch check failed (ha_rc=$ha_rc hb_rc=$hb_rc hb_verify=$hb_verify err=[$hb_err])"
 fi
 
 echo "==> scripts/live-cli-smoke.sh offline & isolated-fleet contract (H2/H3/H4/M22/M24/N3)"
@@ -828,6 +1267,7 @@ mkdir -p "$SMOKE_FLEET/scripts" "$SMOKE_FLEET/tools" "$SMOKE_FLEET/hooks/lib/py"
 cp "$SMOKE_SCRIPT" "$SMOKE_FLEET/scripts/live-cli-smoke.sh" && chmod +x "$SMOKE_FLEET/scripts/live-cli-smoke.sh" || exit 2
 cp "$REPO_ROOT/tools/agent-cli.sh" "$SMOKE_FLEET/tools/agent-cli.sh" && chmod +x "$SMOKE_FLEET/tools/agent-cli.sh" || exit 2
 cp "$PIN_SCRIPT" "$SMOKE_FLEET/tools/pin-clis.sh" && chmod +x "$SMOKE_FLEET/tools/pin-clis.sh" || exit 2
+cp "$REPO_ROOT/hooks/lib/trusted-python.sh" "$SMOKE_FLEET/hooks/lib/trusted-python.sh" || exit 2
 cp "$REPO_ROOT/hooks/lib/py/policy.py" "$SMOKE_FLEET/hooks/lib/py/policy.py" || exit 2
 cp "$REPO_ROOT/hooks/lib/py/cli_dispatch.py" "$SMOKE_FLEET/hooks/lib/py/cli_dispatch.py" || exit 2
 cp "$REPO_ROOT/config/agent-contract.tsv" "$SMOKE_FLEET/config/agent-contract.tsv" || exit 2
@@ -1028,5 +1468,5 @@ PY
 fi
 
 echo
-echo "==> result: $PASS passed, $FAIL failed"
+echo "==> result: $PASS passed, $FAIL failed, $SKIP skipped"
 [[ "$FAIL" -eq 0 ]]

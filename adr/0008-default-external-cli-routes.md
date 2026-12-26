@@ -68,16 +68,45 @@ mapping had nowhere to run until the gate admitted a route.
   * The `grok` route also pins the built-in tool set
     (`--tools read_file,grep,list_dir`), not just the sandbox profile, so project
     settings cannot widen the effective review permissions (audit B11).
-  * The wrapper resolves `agy`, `codex` and `grok` once to a verified physical path,
+  * The wrapper resolves `agy`, `codex` and `grok` to a verified physical path,
     refuses any binary living under agent-writable trees (`${FLEET_ROOT}`, `/tmp`,
-    `/var/tmp`), world-writable directories/files, or untrusted owners, and requires
-    the binary's SHA-256 to match `tools/cli-sha256` immediately before `exec`.
+    `/var/tmp`), world-writable directories/files, or untrusted owners. Group-writable
+    (`0775`) regular files are accepted only for `root:0`; on macOS, `0775` `admin`-group
+    **directories** owned by the current user or `root` are accepted solely under
+    `/opt/homebrew`, `/usr/local`, and `/Applications` (Apple Silicon Homebrew layout),
+    while unpinned Git lookup (`_trusted_git_bin`) excludes that exception and Linux
+    allows only `root:0`. Before every attempt, the dispatcher validates manifest
+    `tools/cli-sha256` (`O_RDONLY|O_NOFOLLOW|O_NONBLOCK`, owner/mode/`st_nlink == 1`)
+    and hashes the binary from a single `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` descriptor
+    immediately before `Popen`. On Linux, execution through `/proc/self/fd/<fd>`
+    (`pass_fds`) is enforced fail-closed: if `/proc/self/fd/<fd>` is unavailable,
+    dispatch aborts with exit `2` rather than falling back to pathname execution.
+    On macOS (no `fexecve(2)`, and relocating signed Mach-O executables/bundles
+    outside their install layout can disrupt `@rpath`/loader-relative dependencies
+    and complicates preserving bundle/signature context without offering `fexecve(2)`
+    semantics), pathname-based execution retains an explicitly accepted narrow
+    verification-to-execution residual window, minimized by completing snapshot and
+    temp-file preparation before final verification.
+    Both `tools/agent-cli.sh` and `tools/pin-clis.sh` share the hardened interpreter
+    selector in `hooks/lib/trusted-python.sh` (preferring OS-managed `/usr/bin/python3`,
+    requiring root ownership and no group/world write bits across every intermediate
+    symlink hop, all ancestor directories up to `/`, and the final resolved executable,
+    and returning the resolved target path). Maintenance operations (`--dump-manifest`,
+    `--check-pin`, `--pin-clis`) require complete manifests covering every backend in
+    `VALID_BACKENDS`; runtime `verify_pin` still parses and validates every row in
+    `tools/cli-sha256` (rejecting any malformed, duplicate, or unknown-backend row),
+    permits partial backend coverage, and fails closed if the requested backend row
+    is absent.
+    Writes serialize under a directory `flock` on `tools/` with atomic `os.replace`.
     `tools/` is agent-immutable (see above), so the pin cannot be rewritten alongside
     the binary. A CLI upgrade therefore fails closed until the pin is refreshed:
 
     ```bash
-    bash tools/pin-clis.sh           # re-pin after a deliberate upgrade
-    bash tools/pin-clis.sh --check   # exit 1 if stale; writes nothing
+    bash tools/pin-clis.sh                                     # re-pin all CLIs after aligned upgrades
+    bash tools/pin-clis.sh --force-replace                     # recover from an invalid/untrusted manifest
+    bash tools/pin-clis.sh --backend NAME [--backend NAME]...  # selectively refresh named backend(s)
+    bash tools/pin-clis.sh --backend agy --backend codex       # example: refresh two backends
+    bash tools/pin-clis.sh --check                             # exit 0 ok, 1 missing/stale, 2 invalid/error, 127 CLI missing
     ```
 
     The script is main-session-only: the Bash gate admits agents to
@@ -86,9 +115,9 @@ mapping had nowhere to run until the gate admitted a route.
     closed and the error names this command; auto-trust on first use is
     deliberately not offered.
 
-    `FLEET_CLI_PIN_FILE` overrides the pin path for the test harness only; an
-    attributed agent cannot set it, because the gate admits only `bash <wrapper> …`
-    and an environment assignment would change `argv[0]`.
+    Runtime strictly reads `<fleet_root>/tools/cli-sha256`; the former
+    `FLEET_CLI_PIN_FILE` environment override was removed (F09, enforced by
+    `tests/hooks.test.sh`) and cannot be used for dual-host divergence.
   * Each backend uses an explicit non-interactive prompt channel and pinned flags:
     * `agy --sandbox --disable-slash-commands --model <model> "--print=<prompt>"`
     * `codex exec --ignore-user-config -s read-only -m <model> -c model_reasoning_effort="xhigh" -`

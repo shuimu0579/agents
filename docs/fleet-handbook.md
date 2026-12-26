@@ -47,9 +47,43 @@ code fetched at launch.
 
 The pin check is deliberately not part of `run_all.sh`: a machine that only uses
 Claude Code and never dispatches to agy/codex/grok has no reason to install them,
-and the check exits 127 when one is missing. Run it when a route is in use, and
-after any CLI upgrade — a stale pin makes the route fail closed rather than trust
+and the check exits 127 when one is missing. Run it when a route is in use, after
+any CLI upgrade, and after pulling `tools/cli-sha256` changes from another host —
+a stale pin makes the route fail closed (exit 2 before fallback) rather than trust
 new bytes. `pin-clis.sh` is main-session-only; agents cannot run it.
+
+Because `tools/cli-sha256` is a single shared tracked manifest, committing upgraded
+digests from one Mac blocks another Mac that still runs older builds on every
+affected role (`anthory`, `mark`, `octavion`, `posca`, and `vorenus` before fallback).
+Coordinate verified CLI upgrades across hosts before committing `tools/cli-sha256`,
+or keep host-local pin updates uncommitted until aligned. Before approving refreshed
+digests, verify publisher provenance outside sandboxes (`codesign --verify --strict`
+plus Team ID and installation source), refresh selectively with
+`bash tools/pin-clis.sh --backend <name>` (or repeat the flag for multiple backends,
+e.g. `bash tools/pin-clis.sh --backend agy --backend codex`, reviewing the printed diff;
+pass `--force-replace` only to recover from an invalid/untrusted manifest), and run
+`bash tools/pin-clis.sh --check` on both machines. Writes serialize via a directory
+`flock` on `tools/` and require a complete manifest for ordinary selective refreshes.
+For rollback: undo an uncommitted
+local refresh with `git checkout HEAD -- tools/cli-sha256`; if an incompatible
+manifest was already pulled into `HEAD`, either restore the prior compatible file
+locally via `git checkout <prev-commit> -- tools/cli-sha256` (e.g. `HEAD~1`), revert
+the shared commit via `git revert <pin-commit>`, or upgrade the lagging host's CLIs
+to match the verified target versions and re-check with `bash tools/pin-clis.sh --check`.
+
+Verified Mac mini (`arm64`) baseline metadata (keep out of `tools/cli-sha256`, which
+stays strictly 3 `<backend> <sha256>` lines):
+
+| Backend | Version | Install source | Team ID |
+|---------|---------|----------------|---------|
+| `agy` | `1.6.4` | Google Antigravity CLI official installer (`~/.local/bin/agy`, Mach-O `arm64`) | `EQHXZ8M8AV` |
+| `codex` | `0.180.0` | Homebrew cask `codex` (Mach-O `arm64`) | `2DC432GLL2` |
+| `grok` | `2.0.25` | Homebrew cask `grok-build` (Mach-O `arm64`) | `5Y6N3AJ54S` |
+
+**Upgrade rationale**: refreshed on `suimumacmini` after vendor CLI upgrades
+(`agy 1.6.1 → 1.6.4`, `codex 0.179.0 → 0.180.0`, `grok 2.0.25` unchanged) and
+host-side `codesign --verify --strict` (`VERIFY_OK`) validation; kept uncommitted
+locally until `suimu` upgrades to matching versions.
 
 Registration and dependency presence are the two failure modes standalone checkouts
 cannot catch on their own: when run outside `~/.claude/agents`, default `tests/run_all.sh`
@@ -205,18 +239,37 @@ explicit exception. `config/cli-routes.tsv` is authoritative for live model IDs
   `bash ~/.claude/agents/tools/agent-cli.sh <role> "<prompt>"` (`bash` only,
   never `sh`; `<role>` must equal the attributed `agent_type`; symlinks and outside-fleet
   aliases are rejected). `hooks/lib/py/cli_dispatch.py` resolves each backend to a
-  verified physical path outside `${FLEET_ROOT}` and `/tmp` (APFS inode + casefold),
-  re-verifies SHA-256 via `O_NOFOLLOW` + `fstat` against `tools/cli-sha256` before
-  every attempt, enforces `access_mode: readonly` sandboxing for `review_cli` roles
-  (ADR 0022), refuses option-looking (`-*`), slash-command (`/*`) and blank prompts,
-  and applies a unified 16384-byte UTF-8 cap on argv and stdin.
+  verified physical path outside `${FLEET_ROOT}` and `/tmp` (APFS inode + casefold;
+  on macOS, `0775` `admin`-group directory trust is scoped solely to `/opt/homebrew`,
+  `/usr/local`, and `/Applications` for pinned CLIs, while unpinned `_trusted_git_bin`
+  excludes that exception and group-writable regular files allow only `root:0`),
+  opens the manifest and executable with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` (checking
+  manifest owner, mode, and `st_nlink == 1`), re-verifies SHA-256 via `fstat` against
+  `tools/cli-sha256` immediately before every attempt (on Linux, execution via
+  `/proc/self/fd/<fd>` is enforced fail-closed — if unavailable, dispatch aborts
+  with exit `2` rather than falling back to pathname execution; on macOS without
+  `fexecve(2)`, and because relocating signed Mach-O executables/bundles can disrupt
+  `@rpath`/loader-relative dependencies without providing `fexecve(2)` semantics,
+  pathname-based `Popen` retains an accepted narrow post-verification
+  residual window, minimized by preparing temp descriptors before final verification),
+  enforces `access_mode: readonly` sandboxing for `review_cli` roles (ADR 0022), refuses
+  option-looking (`-*`), slash-command (`/*`) and blank prompts, and applies a
+  unified 16384-byte UTF-8 cap on argv and stdin. Both `tools/agent-cli.sh` and
+  `tools/pin-clis.sh` share `hooks/lib/trusted-python.sh` (preferring root-owned
+  `/usr/bin/python3`, checking every intermediate symlink hop, all ancestors up to
+  `/`, and the resolved target, and returning the resolved executable path).
+  Maintenance commands enforce complete manifests covering all backends in
+  `VALID_BACKENDS`; runtime `verify_pin` still parses and validates every row
+  (rejecting malformed, duplicate, or unknown-backend rows), permits partial
+  backend coverage, and fails closed if the requested backend row is absent.
   Audit logging for both Bash and Write gates is **best-effort** and non-blocking:
   entries use descriptor-anchored `dir_fd` + `O_NOFOLLOW|O_NONBLOCK` on both `.salt`
   and `gate.log` inside `${CLAUDE_CONFIG_DIR:-~/.claude}/hooks/audit/` (`0700`/`0600`)
   with HMAC-redacted `session_id`, `flock(LOCK_NB)` 5 MiB rotation, and owner/link-count checks;
   logging failures (e.g. non-owned dirs, FIFOs, symlinks, or full disks) never alter gate decisions.
   A CLI upgrade fails closed until the pin is refreshed with
-  `bash tools/pin-clis.sh` (verify with `bash tools/pin-clis.sh --check`).
+  `bash tools/pin-clis.sh` or `bash tools/pin-clis.sh --backend <name>` (verify on
+  every dispatching host with `bash tools/pin-clis.sh --check`).
 - Executor roles (`posca`, `vorenus`) run only the allowlist: read commands,
   git read-only, test runners, `python3 -m unittest`, `python3 -I -m json.tool`, this fleet's
   `tests/*.sh` scripts, and their own bound

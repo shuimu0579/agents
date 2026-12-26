@@ -26,7 +26,7 @@ jobs:
       - name: Bash syntax check (bash -n)
         run: |
           set -euo pipefail
-          for f in hooks/*.sh tools/*.sh scripts/*.sh tests/*.sh; do
+          for f in hooks/*.sh hooks/lib/*.sh tools/*.sh scripts/*.sh tests/*.sh; do
             /bin/bash -n "$f"
           done
 
@@ -38,7 +38,7 @@ jobs:
             exit 1
           fi
           shellcheck -S warning \
-            hooks/*.sh tools/*.sh scripts/*.sh \
+            hooks/*.sh hooks/lib/*.sh tools/*.sh scripts/*.sh \
             tests/run_all.sh tests/guardrails.sh \
             tests/grok-hooks-registration.test.sh tests/hook-e2e.test.sh \
             tests/p1-bypass.test.sh tests/p3-gate-scope.test.sh \

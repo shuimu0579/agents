@@ -26,7 +26,7 @@ bash tools/pin-clis.sh --check
 bash tests/run_all.sh
 ```
 
-`pin-clis.sh --check` is not part of `run_all.sh`. Run it when a route is in use and after any CLI upgrade.
+`pin-clis.sh --check` is not part of `run_all.sh`. Run it when a route is in use, after any CLI upgrade, and after pulling `tools/cli-sha256` changes from another host.
 
 ## Silent pitfalls
 

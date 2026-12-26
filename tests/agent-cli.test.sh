@@ -99,6 +99,7 @@ GROK_HASH="$(pin_sha256 "$SHIMS/grok")" || exit 2
 FLEET="$TMPD/fleet"
 make_fleet "$FLEET"
 printf 'agy %s\ncodex %s\ngrok %s\n' "$AGY_HASH" "$CODEX_HASH" "$GROK_HASH" > "$FLEET/tools/cli-sha256" || exit 2
+chmod 644 "$FLEET/tools/cli-sha256" || exit 2
 
 # 1. Help / no args / unmapped role / trailing option arg.
 for case_spec in "no-args:" "short-h:-h" "long-help:--help"; do
@@ -175,6 +176,7 @@ pin_neg_case() {
       ;;
     absent)
       printf 'codex %s\ngrok %s\n' "$CODEX_HASH" "$GROK_HASH" > "$pf/tools/cli-sha256" || exit 2
+      chmod 644 "$pf/tools/cli-sha256" || exit 2
       want_line="agent-cli: no sha256 pin for agy in $pf_real/tools/cli-sha256"
       ;;
     shorthex)
@@ -183,6 +185,7 @@ pin_neg_case() {
       ;;
     mismatch)
       printf 'agy %064d\n' 0 > "$pf/tools/cli-sha256" || exit 2
+      chmod 644 "$pf/tools/cli-sha256" || exit 2
       want_line="agent-cli: sha256 mismatch for $SHIMS_REAL/agy: expected $(printf '%064d' 0) actual $AGY_HASH"
       ;;
   esac
@@ -360,6 +363,7 @@ FB_AGY_H="$(pin_sha256 "$FB_SHIMS/agy")" || exit 2
 FB_CODEX_H="$(pin_sha256 "$FB_SHIMS/codex")" || exit 2
 FB_GROK_H="$(pin_sha256 "$FB_SHIMS/grok")" || exit 2
 printf 'agy %s\ncodex %s\ngrok %s\n' "$FB_AGY_H" "$FB_CODEX_H" "$FB_GROK_H" > "$FB_FLEET/tools/cli-sha256" || exit 2
+chmod 644 "$FB_FLEET/tools/cli-sha256" || exit 2
 
 FB_SEQ="$TMPD/fb-seq.log"
 : > "$FB_SEQ"
