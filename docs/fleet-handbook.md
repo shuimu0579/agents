@@ -76,15 +76,14 @@ stays strictly 3 `<backend> <sha256>` lines):
 
 | Backend | Version | Install source | Team ID |
 |---------|---------|----------------|---------|
-| `agy` | `1.6.4` | Google Antigravity CLI official installer (`~/.local/bin/agy`, Mach-O `arm64`) | `EQHXZ8M8AV` |
+| `agy` | `1.6.5` | Google Antigravity CLI official installer (`~/.local/bin/agy`, Mach-O `arm64`) | `EQHXZ8M8AV` |
 | `codex` | `0.180.0` | Homebrew cask `codex` (Mach-O `arm64`) | `2DC432GLL2` |
-| `grok` | `2.0.25` | Homebrew cask `grok-build` (Mach-O `arm64`) | `5Y6N3AJ54S` |
+| `grok` | `2.0.31` | Homebrew cask `grok-build` (Mach-O `arm64`) | `5Y6N3AJ54S` |
 
 **Upgrade rationale**: refreshed on `suimumacmini` after vendor CLI upgrades
-(`agy 1.6.1 → 1.6.4`, `codex 0.179.0 → 0.180.0`, `grok 2.0.25` unchanged) and
-host-side `codesign --verify --strict` (`VERIFY_OK`) validation; committed in
-`c8dbe56`; lagging hosts should upgrade to matching versions or roll back locally
-as documented above.
+(`agy 1.6.4 → 1.6.5`, `grok 2.0.25 → 2.0.31`, `codex 0.180.0` unchanged) and
+host-side `codesign --verify --strict` (`VERIFY_OK`) validation; lagging hosts
+should upgrade to matching versions or roll back locally as documented above.
 
 Registration and dependency presence are the two failure modes standalone checkouts
 cannot catch on their own: when run outside `~/.claude/agents`, default `tests/run_all.sh`
